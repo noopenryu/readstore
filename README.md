@@ -28,15 +28,11 @@ orders / order_items) is used throughout.
 
 ## Enable GitHub Pages
 
-**Option A — GitHub Actions (workflow included):**
-1. Push this repo to GitHub (`main` branch).
-2. Repo **Settings → Pages → Build and deployment → Source: GitHub Actions**.
-3. Push (or run the workflow manually) — the site deploys automatically on
-   every push to `main` via `.github/workflows/pages.yml`.
-
-**Option B — Branch source:**
-Settings → Pages → Source: **Deploy from a branch** → `main` / `(root)`.
-(There's a `.nojekyll` file so Jekyll doesn't interfere.)
+This repo is configured for **branch-based** Pages (enabled via the API):
+**Settings → Pages → Source: Deploy from a branch → `main` / `(root)`**.
+Every push to `main` redeploys automatically; there's a `.nojekyll` file so
+Jekyll doesn't interfere. To re-enable from scratch: push to `main`, then set
+that source in Settings → Pages and wait ~1 minute for the first build.
 
 ## Run locally
 
@@ -52,7 +48,6 @@ index.html                  home, curriculum, search, progress
 lessons/*.html              the six lessons
 assets/css/style.css        mobile-first styles (light + dark)
 assets/js/main.js           copy buttons, quizzes, progress, search
-.github/workflows/pages.yml GitHub Pages deployment
 ```
 
 ## Editing
