@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="PostgreSQL indexes and EXPLAIN ANALYZE for backend engineers: B-tree, composite and partial indexes, covering indexes, GIN, and reading execution plans.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 4 · Indexes &amp; EXPLAIN — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 4 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="05-performance-and-patterns.html" class="hide-sm">Next</a><a href="06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 4 · Indexes &amp; EXPLAIN</p>
+<article>
+  <h1>Indexes &amp; EXPLAIN ANALYZE</h1>
+  <p class="lead">“Add an index” is the backend reflex. This lesson makes it a skill: read a plan, spot a sequential scan, design composite/partial/covering indexes, and know when an index hurts.</p>
+  <div class="meta-row"><span class="tag">~35 min</span><span class="tag">Key tool: EXPLAIN (ANALYZE, BUFFERS)</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#explain">Reading EXPLAIN ANALYZE</a></li>
+      <li><a href="#btree">B-tree basics &amp; composite order</a></li>
+      <li><a href="#partial">Partial &amp; covering indexes</a></li>
+      <li><a href="#gin">GIN/GiST: JSONB, arrays, full-text</a></li>
+      <li><a href="#when">When NOT to index (and validation)</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="explain">1 · Reading EXPLAIN ANALYZE</h2>
+  <pre><code><span class="k">EXPLAIN</span> (<span class="k">ANALYZE</span>, <span class="k">BUFFERS</span>)
+<span class="k">SELECT</span> * <span class="k">FROM</span> orders
+<span class="k">WHERE</span> user_id = $1 <span class="k">AND</span> status = <span class="s">'paid'</span>
+<span class="k">ORDER BY</span> created_at <span class="k">DESC</span>;</code></pre>
+  <p>You'll get a tree of nodes. What to look for, in order:</p>
+  <ul>
+    <li><strong>Seq Scan on orders</strong> — reading the whole table. Fine for tiny tables or “most rows match”, suspicious for a selective filter on a big table. Check the <code>rows=…</code> and <code>actual time</code>.</li>
+    <li><strong>Index Scan / Bitmap Index Scan</strong> — using an index. Bitmap is normal for “many matching rows, unordered”.</li>
+    <li><strong>Sort node</strong> — often the hidden cost after filtering; a matching index can eliminate it.</li>
+    <li><strong>rows= estimate vs actual</strong> — wildly off estimates mean stale statistics (<code>ANALYZE table</code>), or correlated columns the planner can't model.</li>
+    <li><strong>Execution Time + Buffers</strong> — buffers tell you how much data was actually read (shared hits/reads); time without buffers can mislead.</li>
+  </ul>
+  <div class="callout warn"><strong>EXPLAIN vs EXPLAIN ANALYZE</strong><p>Plain <code>EXPLAIN</code> shows the <em>plan</em> (and estimates) without running anything. <code>EXPLAIN ANALYZE</code> actually <em>executes</em> the query — great for SELECTs, dangerous to run casually on writes. Use <code>EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)</code> by default when investigating.</p></div>
+
+  <h2 id="btree">2 · B-tree basics &amp; composite order</h2>
+  <p>A B-tree index keeps keys sorted, so equality and range lookups are <code>O(log n)</code> instead of a full scan. For composite indexes, <strong>column order is semantics</strong>: <code>(user_id, created_at)</code> can serve “orders by user, newest first”, but not “newest orders overall” — the leftmost prefix rule.</p>
+  <pre><code><span class="c">-- Serves: WHERE user_id = ? ORDER BY created_at DESC  (common API query)</span>
+<span class="k">CREATE INDEX</span> orders_user_created_idx
+<span class="k">ON</span> orders (user_id, created_at <span class="k">DESC</span>);
+
+<span class="c">-- Serves: WHERE user_id = ? AND status IN (...) ORDER BY created_at DESC</span>
+<span class="c">-- Equality columns first, then the sort/range column last:</span>
+<span class="k">CREATE INDEX</span> orders_user_status_created_idx
+<span class="k">ON</span> orders (user_id, status, created_at <span class="k">DESC</span>);</code></pre>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Rule</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Equality columns first, then range/sort column</td><td>Index is sorted lexicographically; range on an early column stops later columns being usable for ordering/filtering efficiently.</td></tr>
+      <tr><td>Every FK column gets an index</td><td>PostgreSQL does <em>not</em> auto-index foreign keys (unlike the PK). Unindexed FKs make joins and <code>ON DELETE CASCADE</code> seq-scan.</td></tr>
+      <tr><td>One good composite can replace several singles</td><td><code>(user_id, status, created_at)</code> also serves <code>WHERE user_id = ?</code> alone (leftmost prefix).</td></tr>
+    </tbody>
+  </table></div>
+  <pre><code><span class="c">-- The FKs everyone forgets (our schema):</span>
+<span class="k">CREATE INDEX</span> orders_user_idx <span class="k">ON</span> orders (user_id);
+<span class="k">CREATE INDEX</span> order_items_product_idx <span class="k">ON</span> order_items (product_id);
+<span class="c">-- order_items PK (order_id, product_id) already covers order_id lookups.</span></code></pre>
+
+  <h2 id="partial">3 · Partial &amp; covering indexes</h2>
+  <h3>Partial: index only the rows you query</h3>
+  <pre><code><span class="c">-- “Pending orders” queue: most orders aren't pending, so this stays tiny</span>
+<span class="k">CREATE INDEX</span> orders_pending_idx
+<span class="k">ON</span> orders (created_at)
+<span class="k">WHERE</span> status = <span class="s">'pending'</span>;
+
+<span class="c">-- Soft-delete pattern: index only live rows (Lesson 6)</span>
+<span class="k">CREATE UNIQUE INDEX</span> users_live_email_idx
+<span class="k">ON</span> users (lower(email))
+<span class="k">WHERE</span> deleted_at <span class="k">IS NULL</span>;</code></pre>
+  <p>Smaller index = less memory, faster writes, better cache behaviour. The query's <code>WHERE</code> must imply the index predicate for the planner to use it.</p>
+  <h3>Covering (INCLUDE): answer from the index alone</h3>
+  <pre><code><span class="k">CREATE INDEX</span> orders_user_status_created_idx
+<span class="k">ON</span> orders (user_id, status, created_at <span class="k">DESC</span>)
+<span class="k">INCLUDE</span> (total_cents);  <span class="c">-- list endpoints often need only these columns</span></code></pre>
+  <p>An <strong>Index Only Scan</strong> skips the heap entirely when the visibility map cooperates. Excellent for hot list endpoints; pointless (and write-costly) if you <code>SELECT *</code> anyway.</p>
+
+  <h2 id="gin">4 · GIN / GiST: JSONB, arrays, full-text</h2>
+  <pre><code><span class="c">-- JSONB containment (Lesson 1's attributes column)</span>
+<span class="k">CREATE INDEX</span> products_attributes_gin
+<span class="k">ON</span> products <span class="k">USING</span> gin (attributes);
+
+<span class="k">SELECT</span> name <span class="k">FROM</span> products
+<span class="k">WHERE</span> attributes @&gt; <span class="s">'{"color":"red","size":"M"}'</span>;
+
+<span class="c">-- Array overlap (tags):</span>
+<span class="c">-- CREATE INDEX posts_tags_gin ON posts USING gin (tags);</span>
+<span class="c">-- WHERE tags &amp;&amp; ARRAY['postgres','sql']</span></code></pre>
+  <ul>
+    <li><strong>GIN</strong> indexes each element/key inside the value — for <code>@&gt;</code>, <code>&amp;&amp;</code>, full-text <code>@@</code>. Writes cost more; reads on set-membership get fast.</li>
+    <li><strong>GiST</strong> is the range/geometry/general-purpose tree (also usable for some text patterns with extensions).</li>
+    <li>B-tree <em>cannot</em> accelerate <code>@&gt;</code> on jsonb or <code>ILIKE '%substring%'</code>. Match the index type to the operator: that's the whole game.</li>
+  </ul>
+  <div class="callout note"><strong>Trigram escape hatch</strong><p>For leading-wildcard searches (<code>ILIKE '%phone%'</code>) on text, the <code>pg_trgm</code> extension + GIN index is the standard answer before reaching for a separate search engine. Full-text has its own native path — Lesson 5.</p></div>
+
+  <h2 id="when">5 · When NOT to index (and how to validate)</h2>
+  <ul>
+    <li><strong>Small tables</strong> — a seq scan on 200 rows beats any index.</li>
+    <li><strong>Low selectivity</strong> — if 40% of rows match, the planner rightly prefers a seq scan; an index won't fix a query that returns half the table.</li>
+    <li><strong>Write-heavy tables</strong> — every index is paid on every INSERT/UPDATE. Ten speculative indexes can halve ingest throughput.</li>
+    <li><strong>Unused indexes</strong> — find them: <code>pg_stat_user_indexes</code> shows <code>idx_scan</code>; a year at zero means drop it (Lesson 5 has the query).</li>
+  </ul>
+  <p>Validate every index like this: <strong>(1)</strong> capture the baseline plan/time, <strong>(2)</strong> <code>CREATE INDEX CONCURRENTLY</code> in production (no write lock — note: it cannot run inside a transaction block, and your migration tool must allow it), <strong>(3)</strong> re-run <code>EXPLAIN (ANALYZE, BUFFERS)</code> and confirm the scan type/time actually improved, <strong>(4)</strong> watch write latency for a while.</p>
+  <pre><code><span class="c">-- Production-safe index creation:</span>
+<span class="k">CREATE INDEX CONCURRENTLY</span> orders_user_status_created_idx
+<span class="k">ON</span> orders (user_id, status, created_at <span class="k">DESC</span>);</code></pre>
+
+  <h2 id="exercise">6 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> An endpoint runs <code>SELECT * FROM orders WHERE status='paid' ORDER BY created_at DESC LIMIT 20</code> and seq-scans. Propose an index and say which node should disappear from the plan.</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <pre><code><span class="k">CREATE INDEX CONCURRENTLY</span> orders_paid_created_idx
+<span class="k">ON</span> orders (created_at <span class="k">DESC</span>) <span class="k">WHERE</span> status = <span class="s">'paid'</span>;</code></pre>
+    <p>Expect: Seq Scan → Index Scan (backward/normal), and the <strong>Sort node disappears</strong> because the index already yields rows in <code>created_at DESC</code> order within the partial predicate. A composite <code>(status, created_at DESC)</code> also works; partial is smaller if “paid” is a minority.</p>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. For <code>WHERE user_id = ? AND status = ? ORDER BY created_at DESC</code>, the best composite order is…</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false"><code>(created_at, user_id, status)</code></button>
+      <button type="button" class="quiz-opt" data-correct="true"><code>(user_id, status, created_at DESC)</code> — equalities first, sort column last</button>
+      <button type="button" class="quiz-opt" data-correct="false"><code>(status, created_at, user_id)</code></button>
+    </div>
+    <p class="quiz-feedback" data-explain="Lexicographic sort order means equality columns must lead; the ORDER BY column goes last so the index can deliver rows pre-sorted."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. <code>EXPLAIN ANALYZE</code> shows a Seq Scan on a 2-million-row table for <code>WHERE email = ?</code>. First moves?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Rewrite the query in app code</button>
+      <button type="button" class="quiz-opt" data-correct="true">Check for a UNIQUE/index on email (case handling may need <code>lower(email)</code>), add concurrently if missing, re-check the plan</button>
+      <button type="button" class="quiz-opt" data-correct="false">Increase shared_buffers and hope</button>
+    </div>
+    <p class="quiz-feedback" data-explain="A selective equality lookup seq-scanning millions of rows almost always means: no usable index (or expression mismatch like lower(email) vs email). Fix the index, verify with EXPLAIN ANALYZE."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="indexes" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="03-writes-and-transactions.html"><small>Previous</small>← Writes &amp; transactions</a>
+  <a class="next" href="05-performance-and-patterns.html"><small>Next lesson</small>Performance patterns →</a>
+</nav>
+</main>
+
+<footer>Lesson 4 · Indexes &amp; EXPLAIN · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="05-performance-and-patterns.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

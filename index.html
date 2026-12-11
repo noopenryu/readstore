@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Learn PostgreSQL for backend engineering — data modeling, queries, indexes, transactions, performance and real backend patterns. Built for mid-level engineers. Mobile-friendly.">
+<meta name="theme-color" content="#336791">
+<title>PostgreSQL for Backend Engineers — Learn SQL that matters at work</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="logo" href="index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>PostgreSQL · Mid-level track</small></span></a>
+    <nav aria-label="Main">
+      <a href="#lessons">Lessons</a>
+      <a href="lessons/06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a>
+      <a href="lessons/01-modeling-and-types.html">Start</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero reveal-anim">
+    <h1>PostgreSQL, the way backends actually use it.</h1>
+    <p>No toy examples about employees and departments. This track teaches the SQL a mid-level backend engineer reaches for every week: schema design, window functions, upserts, indexes that fix slow queries, transactions, pagination, JSONB — and the traps that cause incidents.</p>
+    <div class="chips">
+      <span class="chip">6 practical lessons</span>
+      <span class="chip">Copy-ready SQL</span>
+      <span class="chip">Quizzes + exercises</span>
+      <span class="chip">Phone-first · works offline after load</span>
+    </div>
+  </section>
+
+  <section class="progress-card" aria-label="Your progress">
+    <div class="progress-head">
+      <strong>Your progress</strong>
+      <span class="muted" data-progress-total="6">saved on this device</span>
+    </div>
+    <div class="progress-track" role="progressbar" aria-label="Lessons completed"><div class="progress-fill" data-progress-fill></div></div>
+    <p class="muted" data-progress-text style="margin:10px 0 0">0 of 6 lessons complete (0%)</p>
+  </section>
+
+  <div class="search-box">
+    <span aria-hidden="true">⌕</span>
+    <input id="lesson-search" type="search" placeholder="Search topics — try “index”, “join”, “upsert”…" aria-label="Search lessons" autocomplete="off">
+  </div>
+
+  <h2 class="section-title" id="lessons">The curriculum</h2>
+  <p class="section-sub">One running example throughout: a small e-commerce / SaaS backend — <code class="inline">users</code>, <code class="inline">products</code>, <code class="inline">orders</code>, <code class="inline">order_items</code>. Learn it in order, or jump to the topic you need before your next PR.</p>
+
+  <div class="grid" id="lesson-grid">
+    <a class="lesson-card" data-lesson-card="modeling" data-search="modeling schema types uuid bigint timestamptz jsonb constraints primary key foreign key enum varchar text create table design" href="lessons/01-modeling-and-types.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 1 · ~25 min</span>
+      <h3>Modeling &amp; types that survive production</h3>
+      <p>Choosing <code>bigint</code> vs <code>uuid</code>, <code>timestamptz</code>, money as cents, constraints, keys, and when JSONB is (and isn't) the answer.</p>
+      <span class="card-meta"><span class="tag">CREATE TABLE</span><span class="tag">Constraints</span><span class="tag">ID strategy</span></span>
+    </a>
+
+    <a class="lesson-card" data-lesson-card="queries" data-search="select joins aggregation group by window functions cte subquery cte nth row_number rank lag lead distinct on" href="lessons/02-queries-in-depth.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 2 · ~35 min</span>
+      <h3>Queries in depth: joins, aggregation &amp; windows</h3>
+      <p>The queries behind dashboards and reports: JOIN correctness, GROUP BY traps, CTEs, and window functions for “latest per group” and running totals.</p>
+      <span class="card-meta"><span class="tag">JOINs</span><span class="tag">Window fns</span><span class="tag">CTEs</span></span>
+    </a>
+
+    <a class="lesson-card" data-lesson-card="writes" data-search="insert update delete upsert on conflict returning transactions isolation locking deadlock mvcc for update serializable" href="lessons/03-writes-and-transactions.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 3 · ~30 min</span>
+      <h3>Writes, upserts &amp; transactions</h3>
+      <p><code>INSERT … ON CONFLICT</code>, <code>RETURNING</code>, bulk writes, isolation levels, row locks, deadlocks, and optimistic locking with a <code>version</code> column.</p>
+      <span class="card-meta"><span class="tag">Upsert</span><span class="tag">Isolation</span><span class="tag">Locking</span></span>
+    </a>
+
+    <a class="lesson-card" data-lesson-card="indexes" data-search="indexes btree composite partial gin gist covering explain analyze seq scan index scan performance slow query" href="lessons/04-indexes-and-explain.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 4 · ~35 min</span>
+      <h3>Indexes &amp; EXPLAIN ANALYZE</h3>
+      <p>Read an execution plan like a backend engineer: composite index order, partial indexes, covering indexes, GIN for JSONB — and when an index makes things worse.</p>
+      <span class="card-meta"><span class="tag">B-tree</span><span class="tag">EXPLAIN</span><span class="tag">GIN</span></span>
+    </a>
+
+    <a class="lesson-card" data-lesson-card="performance" data-search="pagination keyset cursor offset n+1 jsonb full text search tsquery partitioning pg_stat_statements vacuum bloat connection pooling" href="lessons/05-performance-and-patterns.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 5 · ~30 min</span>
+      <h3>Performance patterns: pagination, JSONB &amp; search</h3>
+      <p>Keyset pagination, killing N+1 queries, JSONB querying, full-text search, and the admin queries (<code>pg_stat_*</code>) you run when prod is slow.</p>
+      <span class="card-meta"><span class="tag">Keyset paging</span><span class="tag">N+1</span><span class="tag">pg_stat</span></span>
+    </a>
+
+    <a class="lesson-card" data-lesson-card="playbook" data-search="backend patterns rbac auth permissions soft delete audit migrations idempotency optimistic locking interview cheat sheet real world" href="lessons/06-backend-playbook.html">
+      <span class="done-badge">Done ✓</span><span class="lesson-num">Lesson 6 · ~30 min + cheat sheet</span>
+      <h3>The backend playbook &amp; cheat sheet</h3>
+      <p>RBAC tables, soft deletes, idempotency keys, safe migrations, audit columns — plus a one-page cheat sheet and the SQL tasks interviews actually ask.</p>
+      <span class="card-meta"><span class="tag">RBAC</span><span class="tag">Migrations</span><span class="tag">Interview prep</span></span>
+    </a>
+  </div>
+  <div class="no-results" id="no-results">No lesson matches that search yet. Try “index”, “join”, or “transaction”.</div>
+
+  <h2 class="section-title">How to use this on your phone</h2>
+  <section class="progress-card">
+    <ol style="margin:0;padding-left:22px">
+      <li><strong>Read a lesson in one sitting</strong> (~25–35 min). Every code block has a Copy button — paste it into <code class="inline">psql</code>, DBeaver, or your ORM's raw-query editor.</li>
+      <li><strong>Do the exercise before opening the answer.</strong> Guessing first is where the learning happens.</li>
+      <li><strong>Mark it complete.</strong> Progress is stored only in your browser (<code class="inline">localStorage</code>) — no account, no tracking.</li>
+      <li><strong>Keep Lesson 6 open during code review.</strong> The cheat sheet is designed to be checked mid-task.</li>
+    </ol>
+    <p class="muted" style="margin:14px 0 0">Prerequisite: you can already write a basic <code>SELECT … WHERE …</code> and have seen a <code>JOIN</code>. Everything else is built up here — PostgreSQL 14+ syntax throughout.</p>
+    <p style="margin:16px 0 0"><a class="btn btn-primary btn-block" href="lessons/01-modeling-and-types.html">Start Lesson 1 →</a></p>
+  </section>
+
+  <h2 class="section-title">Who this is for</h2>
+  <section class="progress-card" style="margin-bottom:0">
+    <div class="table-scroll" style="margin-bottom:0">
+      <table>
+        <thead><tr><th>Situation</th><th>Start here</th></tr></thead>
+        <tbody>
+          <tr><td>“My query got slow as data grew”</td><td><a href="lessons/04-indexes-and-explain.html">Lesson 4</a> → <a href="lessons/05-performance-and-patterns.html">Lesson 5</a></td></tr>
+          <tr><td>“I need latest record per user / top N per category”</td><td><a href="lessons/02-queries-in-depth.html">Lesson 2 — window functions</a></td></tr>
+          <tr><td>“Double submit created two orders”</td><td><a href="lessons/03-writes-and-transactions.html">Lesson 3 — upsert &amp; idempotency</a></td></tr>
+          <tr><td>“Designing tables for a new feature”</td><td><a href="lessons/01-modeling-and-types.html">Lesson 1</a> → <a href="lessons/06-backend-playbook.html">Lesson 6</a></td></tr>
+          <tr><td>“Interview in two weeks”</td><td><a href="lessons/06-backend-playbook.html#interview">Lesson 6 drills</a> + cheat sheet on repeat</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>PostgreSQL for Backend Engineers · Built for GitHub Pages · <span id="year"></span><br>Progress lives only in your browser. Always test migrations on a copy of real-shaped data.</footer>
+
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="index.html" class="active"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+  <a href="lessons/06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="lessons/01-modeling-and-types.html"><span class="bn-icon" aria-hidden="true">▶</span>Start</a>
+</nav>
+<script src="assets/js/main.js" defer></script>
+</body>
+</html>

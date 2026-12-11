@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="PostgreSQL data modeling for backend engineers: types, UUID vs bigint, timestamptz, money, constraints, keys and JSONB decisions.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 1 · Modeling &amp; types — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 1 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="02-queries-in-depth.html" class="hide-sm">Next</a><a href="06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 1 · Modeling &amp; types</p>
+<article>
+  <h1>Modeling &amp; types that survive production</h1>
+  <p class="lead">Most “database bugs” in backend code are modeling decisions made on day one: the wrong id type, money as float, timestamps without time zones, uniqueness enforced only in application code. This lesson fixes the foundations.</p>
+  <div class="meta-row"><span class="tag">~25 min</span><span class="tag">PostgreSQL 14+</span><span class="tag">Prereq: basic SELECT</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#schema">Our running example schema</a></li>
+      <li><a href="#ids">Primary keys: bigint vs UUID</a></li>
+      <li><a href="#types">Types that matter: text, timestamptz, money, jsonb</a></li>
+      <li><a href="#constraints">Constraints — let the DB say no</a></li>
+      <li><a href="#jsonb-decision">Relational columns vs JSONB</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="schema">1 · Our running example schema</h2>
+  <p>Every lesson uses the same small e-commerce schema, so patterns compound instead of resetting. Study the shape now; we query and index it all course long:</p>
+  <pre><code><span class="c">-- users, products, orders, order_items</span>
+<span class="k">CREATE TABLE</span> users (
+  id            uuid <span class="k">PRIMARY KEY DEFAULT</span> gen_random_uuid(),
+  email         text <span class="k">NOT NULL UNIQUE</span>,
+  password_hash text <span class="k">NOT NULL</span>,
+  role          text <span class="k">NOT NULL DEFAULT</span> <span class="s">'customer'</span>
+                <span class="k">CHECK</span> (role <span class="k">IN</span> (<span class="s">'customer'</span>, <span class="s">'admin'</span>, <span class="s">'support'</span>)),
+  created_at    timestamptz <span class="k">NOT NULL DEFAULT</span> now()
+);
+
+<span class="k">CREATE TABLE</span> products (
+  id          bigint <span class="k">GENERATED ALWAYS AS IDENTITY PRIMARY KEY</span>,
+  sku         text <span class="k">NOT NULL UNIQUE</span>,
+  name        text <span class="k">NOT NULL</span>,
+  price_cents int  <span class="k">NOT NULL CHECK</span> (price_cents &gt;= <span class="n">0</span>),
+  stock       int  <span class="k">NOT NULL DEFAULT</span> <span class="n">0</span> <span class="k">CHECK</span> (stock &gt;= <span class="n">0</span>),
+  created_at  timestamptz <span class="k">NOT NULL DEFAULT</span> now()
+);
+
+<span class="k">CREATE TABLE</span> orders (
+  id           uuid <span class="k">PRIMARY KEY DEFAULT</span> gen_random_uuid(),
+  user_id      uuid <span class="k">NOT NULL REFERENCES</span> users(id) <span class="k">ON DELETE RESTRICT</span>,
+  status       text <span class="k">NOT NULL DEFAULT</span> <span class="s">'pending'</span>
+               <span class="k">CHECK</span> (status <span class="k">IN</span> (<span class="s">'pending'</span>,<span class="s">'paid'</span>,<span class="s">'shipped'</span>,<span class="s">'cancelled'</span>)),
+  total_cents  int <span class="k">NOT NULL DEFAULT</span> <span class="n">0</span>,
+  version      int <span class="k">NOT NULL DEFAULT</span> <span class="n">1</span>,  <span class="c">-- optimistic locking, Lesson 3</span>
+  created_at   timestamptz <span class="k">NOT NULL DEFAULT</span> now(),
+  updated_at   timestamptz <span class="k">NOT NULL DEFAULT</span> now()
+);
+
+<span class="k">CREATE TABLE</span> order_items (
+  order_id         uuid <span class="k">NOT NULL REFERENCES</span> orders(id) <span class="k">ON DELETE CASCADE</span>,
+  product_id       bigint <span class="k">NOT NULL REFERENCES</span> products(id),
+  quantity         int <span class="k">NOT NULL CHECK</span> (quantity &gt; <span class="n">0</span>),
+  unit_price_cents int <span class="k">NOT NULL</span>,  <span class="c">-- snapshot price at purchase time</span>
+  <span class="k">PRIMARY KEY</span> (order_id, product_id)
+);</code></pre>
+  <p>Notice three habits already: <strong>snapshot fields</strong> (<code class="inline">unit_price_cents</code> — price can change later, the order must not), <strong>explicit <code class="inline">ON DELETE</code> behaviour</strong>, and <strong>constraints in the schema</strong>, not just in your ORM models.</p>
+
+  <h2 id="ids">2 · Primary keys: bigint vs UUID</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th></th><th><code>bigint GENERATED ALWAYS AS IDENTITY</code></th><th><code>uuid DEFAULT gen_random_uuid()</code></th></tr></thead>
+    <tbody>
+      <tr><td><strong>Size</strong></td><td>8 bytes — smaller indexes, faster joins</td><td>16 bytes — bigger indexes, more cache pressure</td></tr>
+      <tr><td><strong>Guessable?</strong></td><td>Yes: <code>/orders/1042</code> → <code>1043</code>. Never expose raw ids as authorization.</td><td>Effectively unguessable — safe to put in URLs</td></tr>
+      <tr><td><strong>Distributed inserts</strong></td><td>Sequence is a single point of coordination</td><td>Any app server can generate one without asking the DB</td></tr>
+      <tr><td><strong>Debugging</strong></td><td>Short, sortable, human-friendly in logs</td><td>Long; random v4 UUIDs also hurt index locality</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout tip"><strong>Rule of thumb used by many teams</strong><p>Internal, high-volume, never-exposed entities → <code>bigint identity</code>. Entities whose ids appear in URLs, are created on multiple servers, or are synced between systems → <code>uuid</code>. The common mistake is <code>serial</code> (starts at 1, overflows at 2.1B) — always prefer <code>bigint</code>.</p></div>
+  <p>Whatever you choose, add an explicit <code class="inline">PRIMARY KEY</code> on every table. A table without one makes replication, <code>ON CONFLICT</code> upserts, and ORMs (which assume a PK) painful.</p>
+
+  <h2 id="types">3 · Types that matter</h2>
+  <h3><code>text</code>, not <code>varchar(n)</code></h3>
+  <p><code>varchar(255)</code> buys you nothing in PostgreSQL: it stores the same way as <code>text</code>, and the length limit only causes migration pain when a value exceeds it. Use <code>text</code> and enforce length with a <code>CHECK</code> only if the business truly has a limit. (MySQL habits don't transfer.)</p>
+  <h3><code>timestamptz</code>, always</h3>
+  <pre><code><span class="c">-- timestamptz stores a UTC instant; display converts to session time zone</span>
+<span class="k">SELECT</span> now(), current_setting(<span class="s">'TIMEZONE'</span>);
+<span class="c">-- SET TIME ZONE 'Asia/Bangkok';  -- affects display only, storage is UTC</span></code></pre>
+  <p>Plain <code>timestamp</code> silently drops zone information — the classic “works in staging, wrong in prod after the server moved” bug. For an instant in time use <code>timestamptz</code>. Use plain <code>date</code> only for zone-free concepts like a birthday.</p>
+  <h3>Money: integer cents, never float</h3>
+  <p><code>0.1 + 0.2 ≠ 0.3</code> in binary floating point, and that error lands in invoices. Store <code>price_cents int</code> (or <code>bigint</code> / <code>numeric(19,2)</code> if you must keep decimals) and format in the presentation layer. The <code>CHECK (price_cents &gt;= 0)</code> above catches negative-price bugs at insert time.</p>
+  <h3>Booleans, enums, arrays</h3>
+  <ul>
+    <li><code>boolean NOT NULL DEFAULT false</code> — avoid nullable booleans; “unknown” vs <code>false</code> confuses every <code>WHERE</code>.</li>
+    <li>Native <code>enum</code> types are rigid (adding a value needs a migration and can't run in a transaction in older PG). Many teams use <code>text + CHECK</code> instead — easier to evolve, still DB-enforced.</li>
+    <li>Arrays (<code>text[]</code>) are fine for small, same-entity lists (tags). If you need to query “which users have tag X” at scale or enforce uniqueness per row, that's a join table. See Lesson 6 (RBAC).</li>
+  </ul>
+  <h3><code>jsonb</code> — know what you're opting into</h3>
+  <pre><code><span class="c">-- jsonb: binary, deduplicated keys, indexable (GIN). Good for:</span>
+<span class="k">ALTER TABLE</span> products <span class="k">ADD COLUMN</span> attributes jsonb <span class="k">NOT NULL DEFAULT</span> <span class="s">'{}'</span>;
+
+<span class="k">SELECT</span> name, attributes-&gt;&gt;<span class="s">'color'</span> <span class="k">AS</span> color
+<span class="k">FROM</span> products
+<span class="k">WHERE</span> attributes @&gt; <span class="s">'{"color":"red"}'</span>;  <span class="c">-- containment, GIN-indexable</span></code></pre>
+  <p>Use <code>jsonb</code> for genuinely variable attributes (product specs, webhook payloads, provider responses). Don't use it to dodge schema design for core fields like email, price, or status — you lose constraints, types, and cheap indexes.</p>
+
+  <h2 id="constraints">4 · Constraints — let the database say no</h2>
+  <p>Application validation is bypassed by scripts, other services, and race conditions. Constraints are the last line of defence and they cost almost nothing:</p>
+  <pre><code><span class="c">-- Uniqueness that survives concurrent requests (this is not just an index)</span>
+<span class="k">ALTER TABLE</span> users <span class="k">ADD CONSTRAINT</span> users_email_key <span class="k">UNIQUE</span> (email);
+
+<span class="c">-- Case-insensitive email uniqueness: one account per email, any casing</span>
+<span class="k">CREATE UNIQUE INDEX</span> users_email_lower_idx
+  <span class="k">ON</span> users (lower(email));
+
+<span class="c">-- Foreign keys with intentional delete behaviour</span>
+<span class="c">-- RESTRICT: refuse to delete a user who has orders  (protects history)</span>
+<span class="c">-- CASCADE:  deleting an order removes its items</span>
+<span class="c">-- SET NULL: keep the row, clear the reference (needs nullable column)</span></code></pre>
+  <div class="callout warn"><strong>The email race</strong><p>“Check if email exists, then insert” in app code has a race: two requests pass the check simultaneously. Without a UNIQUE constraint both succeed. With one, the second gets error <code>23505</code> — catch it and return “email already taken”. Lesson 3 turns this into upsert patterns.</p></div>
+  <p>Also add <code>NOT NULL</code> deliberately. Every nullable column triples your mental model (<code>NULL</code>, value, absent) and leaks into every query: <code>WHERE col &lt;&gt; 'x'</code> silently excludes NULLs. Treat nullable as a design decision, not a default.</p>
+
+  <h2 id="jsonb-decision">5 · Relational columns vs JSONB — decision guide</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Ask yourself</th><th>Column</th><th>JSONB</th></tr></thead>
+    <tbody>
+      <tr><td>Do I filter / join / sort by it?</td><td>✓ Always</td><td>Only with GIN + expressions</td></tr>
+      <tr><td>Must it be unique or FK-valid?</td><td>✓</td><td>✗</td></tr>
+      <tr><td>Shape varies per row, rarely queried?</td><td>✗</td><td>✓ (specs, metadata, raw payloads)</td></tr>
+      <tr><td>Reports need it aggregated?</td><td>✓</td><td>Painful</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout note"><strong>On-call habit</strong><p>Before adding a column, write the query that will read it. If you can't, you're storing data you'll never use — and JSONB “flexibility” usually means the schema design conversation was skipped.</p></div>
+
+  <h2 id="exercise">6 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> A teammate proposes storing an order's products as <code>orders.product_ids bigint[]</code> “to keep it simple”. List two queries from Lessons 2–3 that become painful or impossible, then sketch the <code>order_items</code> alternative. (Hint: joining product names/prices; enforcing that the product exists; updating quantity of one line; snapshotting price.)</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <ul>
+      <li><strong>Joins &amp; integrity:</strong> an array can't hold a foreign key per element, so deleted/nonexistent products go unnoticed and prices must be fetched with unnest gymnastics.</li>
+      <li><strong>Constraints:</strong> no rows to put <code>CHECK (quantity &gt; 0)</code>, <code>unit_price_cents</code> snapshot, or a composite PK preventing duplicate lines.</li>
+      <li><strong>Fix:</strong> the <code>order_items</code> join table shown at the top — one row per line, FKs to both parents, snapshot price, <code>ON DELETE CASCADE</code> from the order.</li>
+    </ul>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. Why prefer <code>timestamptz</code> over <code>timestamp</code> for <code>created_at</code>?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">It's faster to store</button>
+      <button type="button" class="quiz-opt" data-correct="true">It preserves the time-zone offset, so the instant is unambiguous anywhere in the world</button>
+      <button type="button" class="quiz-opt" data-correct="false">It auto-updates on every row change</button>
+    </div>
+    <p class="quiz-feedback" data-explain="timestamptz stores a UTC instant and converts for display. Plain timestamp silently loses zone info. Auto-updating needs a trigger/default, not the type."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. Two requests register the same email at once. What actually prevents duplicates?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Checking existence in app code before INSERT</button>
+      <button type="button" class="quiz-opt" data-correct="true">A UNIQUE constraint/index — the loser gets error 23505</button>
+      <button type="button" class="quiz-opt" data-correct="false">A frontend form validation</button>
+    </div>
+    <p class="quiz-feedback" data-explain="App-level checks race under concurrency. The DB constraint is atomic — catch 23505 and translate it to a friendly 409."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="modeling" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="../index.html"><small>Back</small>← All lessons</a>
+  <a class="next" href="02-queries-in-depth.html"><small>Next lesson</small>Queries in depth →</a>
+</nav>
+</main>
+
+<footer>Lesson 1 · Modeling &amp; types · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="02-queries-in-depth.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

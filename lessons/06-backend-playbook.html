@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Backend playbook for PostgreSQL: RBAC schema, soft deletes, idempotency keys, safe migrations, audit columns, interview drills and a one-page cheat sheet.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 6 · Backend playbook &amp; cheat sheet — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 6 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="01-modeling-and-types.html" class="hide-sm">Restart</a><a href="#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 6 · Backend playbook</p>
+<article>
+  <h1>The backend playbook &amp; cheat sheet</h1>
+  <p class="lead">Everything now assembled into the schemas and habits you'll reach for in real features: permissions, soft deletes, idempotent writes, safe migrations — plus the drills interviews actually set.</p>
+  <div class="meta-row"><span class="tag">~30 min + drills</span><span class="tag">Includes one-page cheat sheet ↓</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#rbac">RBAC schema (roles &amp; permissions)</a></li>
+      <li><a href="#softdelete">Soft deletes done right</a></li>
+      <li><a href="#idempotency">Idempotency &amp; audit columns</a></li>
+      <li><a href="#migrations">Safe migrations in production</a></li>
+      <li><a href="#interview">Interview drills</a></li>
+      <li><a href="#cheat-sheet">Cheat sheet</a></li>
+    </ol>
+  </details>
+
+  <h2 id="rbac">1 · RBAC schema — roles &amp; permissions</h2>
+  <p>The comma-string roles column (<code>users.roles = 'admin,editor'</code>) collapses the first time you query “all editors”. Model it relationally — it's three small tables:</p>
+  <pre><code><span class="k">CREATE TABLE</span> roles (
+  id   int <span class="k">GENERATED ALWAYS AS IDENTITY PRIMARY KEY</span>,
+  name text <span class="k">NOT NULL UNIQUE</span>   <span class="c">-- 'admin', 'editor', 'support'</span>
+);
+<span class="k">CREATE TABLE</span> permissions (
+  id   int <span class="k">GENERATED ALWAYS AS IDENTITY PRIMARY KEY</span>,
+  name text <span class="k">NOT NULL UNIQUE</span>   <span class="c">-- 'orders:refund', 'products:edit'</span>
+);
+<span class="k">CREATE TABLE</span> role_permissions (
+  role_id       int <span class="k">NOT NULL REFERENCES</span> roles(id) <span class="k">ON DELETE CASCADE</span>,
+  permission_id int <span class="k">NOT NULL REFERENCES</span> permissions(id) <span class="k">ON DELETE CASCADE</span>,
+  <span class="k">PRIMARY KEY</span> (role_id, permission_id)
+);
+<span class="k">CREATE TABLE</span> user_roles (
+  user_id uuid <span class="k">NOT NULL REFERENCES</span> users(id) <span class="k">ON DELETE CASCADE</span>,
+  role_id int  <span class="k">NOT NULL REFERENCES</span> roles(id) <span class="k">ON DELETE CASCADE</span>,
+  <span class="k">PRIMARY KEY</span> (user_id, role_id)
+);</code></pre>
+  <pre><code><span class="c">-- “Can this user refund orders?” — one query, index-friendly</span>
+<span class="k">SELECT EXISTS</span> (
+  <span class="k">SELECT</span> <span class="n">1</span>
+  <span class="k">FROM</span> user_roles ur
+  <span class="k">JOIN</span> role_permissions rp <span class="k">ON</span> rp.role_id = ur.role_id
+  <span class="k">JOIN</span> permissions p <span class="k">ON</span> p.id = rp.permission_id
+  <span class="k">WHERE</span> ur.user_id = $1 <span class="k">AND</span> p.name = <span class="s">'orders:refund'</span>
+);
+
+<span class="c">-- All permission names for a user (for token claims / UI gating)</span>
+<span class="k">SELECT DISTINCT</span> p.name
+<span class="k">FROM</span> user_roles ur
+<span class="k">JOIN</span> role_permissions rp <span class="k">ON</span> rp.role_id = ur.role_id
+<span class="k">JOIN</span> permissions p <span class="k">ON</span> p.id = rp.permission_id
+<span class="k">WHERE</span> ur.user_id = $1;</code></pre>
+  <p>Cache the resulting permission set in your auth layer (token/session), but the DB schema above is the source of truth — queryable, constraint-checked, and refactorable. Note the pattern repeats Lesson 1: join tables with composite PKs, explicit <code>ON DELETE CASCADE</code>.</p>
+
+  <h2 id="softdelete">2 · Soft deletes done right</h2>
+  <pre><code><span class="k">ALTER TABLE</span> users <span class="k">ADD COLUMN</span> deleted_at timestamptz;  <span class="c">-- NULL = alive</span>
+
+<span class="c">-- “Delete” = stamp it:</span>
+<span class="k">UPDATE</span> users <span class="k">SET</span> deleted_at = now() <span class="k">WHERE</span> id = $1 <span class="k">AND</span> deleted_at <span class="k">IS NULL</span>;
+
+<span class="c">-- Every read path must now filter live rows (the hidden tax):</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> users <span class="k">WHERE</span> deleted_at <span class="k">IS NULL</span>;</code></pre>
+  <ul>
+    <li><strong>Benefit:</strong> accidental deletes are recoverable; FK history survives; audit trails stay intact.</li>
+    <li><strong>Tax:</strong> <em>every</em> query (including joins and uniqueness) must remember the filter. A forgotten one resurrects deleted users into your API — the most common soft-delete bug.</li>
+    <li><strong>Uniqueness:</strong> use a partial unique index so a deleted email can be re-registered (Lesson 4): <code>CREATE UNIQUE INDEX … ON users(lower(email)) WHERE deleted_at IS NULL</code>.</li>
+    <li><strong>Views help:</strong> expose <code>active_users</code> as a view (<code>WHERE deleted_at IS NULL</code>) and make app code query the view by default.</li>
+  </ul>
+  <div class="callout warn"><strong>Decide per entity</strong><p>Soft-delete user-facing, legally-audited entities (users, orders). Hard-delete ephemeral data (sessions, cache rows, events) — soft-deleting everything rots indexes and confuses every query. And remember GDPR/right-to-erasure: “soft” deleted personal data may still need real deletion on request.</p></div>
+
+  <h2 id="idempotency">3 · Idempotency &amp; audit columns</h2>
+  <pre><code><span class="c">-- Audit + concurrency columns on mutable tables (habit from Lesson 1)</span>
+<span class="c">-- created_at timestamptz NOT NULL DEFAULT now()</span>
+<span class="c">-- updated_at timestamptz NOT NULL DEFAULT now()  (+ trigger or app sets it)</span>
+<span class="c">-- created_by uuid REFERENCES users(id), version int NOT NULL DEFAULT 1</span>
+
+<span class="c">-- Idempotent order creation: client sends Idempotency-Key header</span>
+<span class="k">CREATE TABLE</span> orders_idempotency (
+  key        text <span class="k">PRIMARY KEY</span>,          <span class="c">-- the client's key</span>
+  order_id   uuid <span class="k">NOT NULL REFERENCES</span> orders(id),
+  created_at timestamptz <span class="k">NOT NULL DEFAULT</span> now()
+);
+
+<span class="c">-- In ONE transaction:</span>
+<span class="c">-- 1. INSERT order (Lesson 3 pattern)</span>
+<span class="c">-- 2. INSERT INTO orders_idempotency(key, order_id) VALUES ($key, $order_id)</span>
+<span class="c">-- On retry, the PK conflict rolls back/returns the original order instead</span>
+<span class="c">-- of creating a duplicate. Store the response body too, if you can.</span></code></pre>
+  <p>Combined with Lesson 3's upsert/atomic-update patterns, this is how payment-grade endpoints survive client retries, double taps, and network timeouts (where “did it commit?” is genuinely unknowable).</p>
+
+  <h2 id="migrations">4 · Safe migrations in production</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Change</th><th>Safe way</th><th>Avoid</th></tr></thead>
+    <tbody>
+      <tr><td>Add nullable column</td><td><code>ADD COLUMN …</code> (metadata-only in PG11+, instant)</td><td>—</td></tr>
+      <tr><td>Add column with default</td><td>Constant defaults are instant in modern PG</td><td>Backfill in the same migration on huge tables</td></tr>
+      <tr><td>Add NOT NULL</td><td>Add nullable → backfill in batches → <code>SET NOT NULL</code></td><td>One-shot NOT NULL on a big table (long lock + rewrite)</td></tr>
+      <tr><td>New index</td><td><code>CREATE INDEX CONCURRENTLY</code></td><td>Plain <code>CREATE INDEX</code> (write-blocking lock)</td></tr>
+      <tr><td>Rename/drop column</td><td>Expand → dual-write → contract across deploys</td><td>Drop in the same deploy that stops using it</td></tr>
+      <tr><td>Change column type</td><td>New column, backfill, swap, drop old (expand/contract)</td><td>In-place <code>ALTER TYPE</code> on hot tables</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout tip"><strong>Expand → migrate → contract</strong><p>Ship the new column (expand), deploy code that writes both and reads new (migrate/backfill in batches), then a later deploy drops the old (contract). Each step is independently reversible and zero-downtime. This one habit prevents most migration incidents.</p></div>
+  <p>Also: keep migrations in the repo, immutable once applied, one logical change each, and test them against a production-<em>shaped</em> dump — “works on 40 seed rows” tells you nothing about locks on 40 million.</p>
+
+  <h2 id="interview">5 · Interview drills (do them out loud)</h2>
+  <p>These mirror common mid-level backend/SQL interviews. Write each query from scratch on your phone notes before checking Lesson 2:</p>
+  <ol>
+    <li><strong>Second-highest salary / second most recent order per user</strong> — <code>row_number()</code> or <code>DENSE_RANK()</code> pattern (Lesson 2).</li>
+    <li><strong>Top 3 products per category</strong> — window function inside a subquery/CTE, filter <code>rn &lt;= 3</code>: <code>row_number() OVER (PARTITION BY category ORDER BY units DESC)</code>.</li>
+    <li><strong>Users who never ordered</strong> — <code>LEFT JOIN … WHERE o.id IS NULL</code> or <code>NOT EXISTS</code> (prefer NOT EXISTS).</li>
+    <li><strong>Duplicate emails cleanup</strong> — find with <code>GROUP BY lower(email) HAVING count(*) &gt; 1</code>, then decide survivor + constraints.</li>
+    <li><strong>Schema design</strong>: “Design tables for a blog with tags, comments, likes” — join tables, composite PKs, FK delete rules (Lesson 1 + RBAC pattern above).</li>
+    <li><strong>“This query is slow, walk me through it”</strong> — <code>EXPLAIN (ANALYZE, BUFFERS)</code> → seq scan? rows estimate? sort? → index design → re-measure (Lesson 4). Narrate the steps; interviewers score the process.</li>
+  </ol>
+  <details class="answer"><summary>Drill 2 answered — top 3 products per category</summary><div class="answer-body">
+    <pre><code><span class="k">WITH</span> units <span class="k">AS</span> (
+  <span class="k">SELECT</span> p.category, p.name, sum(oi.quantity) <span class="k">AS</span> sold
+  <span class="k">FROM</span> order_items oi
+  <span class="k">JOIN</span> products p <span class="k">ON</span> p.id = oi.product_id
+  <span class="k">GROUP BY</span> p.category, p.id, p.name
+),
+ranked <span class="k">AS</span> (
+  <span class="k">SELECT</span> *, row_number() <span class="k">OVER</span> (
+             <span class="k">PARTITION BY</span> category <span class="k">ORDER BY</span> sold <span class="k">DESC</span>) <span class="k">AS</span> rn
+  <span class="k">FROM</span> units
+)
+<span class="k">SELECT</span> category, name, sold <span class="k">FROM</span> ranked <span class="k">WHERE</span> rn &lt;= <span class="n">3</span>;</code></pre>
+  </div></details>
+
+  <h2 id="cheat-sheet">6 · Cheat sheet — keep this open</h2>
+  <div class="cheat-row"><div><strong>Pick an id</strong></div><div><code>bigint IDENTITY</code> internal/fast · <code>uuid gen_random_uuid()</code> if exposed or generated everywhere. Never <code>serial</code>.</div></div>
+  <div class="cheat-row"><div><strong>Types</strong></div><div><code>text</code> (not varchar) · <code>timestamptz</code> always · money = <code>int</code> cents · <code>boolean NOT NULL DEFAULT false</code> · enums as <code>text + CHECK</code> by default.</div></div>
+  <div class="cheat-row"><div><strong>Integrity</strong></div><div>UNIQUE / CHECK / FK / NOT NULL in the DB. Catch <code>23505</code> → 409. Index every FK. Decide <code>ON DELETE</code> explicitly.</div></div>
+  <div class="cheat-row"><div><strong>Latest per group</strong></div><div><code>row_number() OVER (PARTITION BY … ORDER BY … DESC)</code> → <code>rn=1</code>, or <code>DISTINCT ON (group) … ORDER BY group, … DESC</code>.</div></div>
+  <div class="cheat-row"><div><strong>No fan-out</strong></div><div>Aggregate each entity in its own CTE, then join aggregates. “How many rows per entity after this JOIN?”</div></div>
+  <div class="cheat-row"><div><strong>Upsert</strong></div><div><code>INSERT … ON CONFLICT (col) DO UPDATE SET … = EXCLUDED.col RETURNING …</code> (needs matching UNIQUE).</div></div>
+  <div class="cheat-row"><div><strong>Atomic stock guard</strong></div><div><code>UPDATE … SET stock = stock - $2 WHERE id=$1 AND stock &gt;= $2 RETURNING stock</code> — 0 rows = fail.</div></div>
+  <div class="cheat-row"><div><strong>Isolation</strong></div><div>Default <code>READ COMMITTED</code>. Escalate deliberately: locks, conditional updates, <code>REPEATABLE READ</code>, <code>SERIALIZABLE</code> (+retries).</div></div>
+  <div class="cheat-row"><div><strong>Locking</strong></div><div><code>FOR UPDATE</code> critical sections · <code>SKIP LOCKED</code> job queues · lock in consistent <code>ORDER BY id</code> to prevent deadlocks · <code>version</code> column for optimistic edits.</div></div>
+  <div class="cheat-row"><div><strong>Indexes</strong></div><div>Equality cols first, then sort/range. Partial for queues/soft-delete. <code>INCLUDE</code> for covering. GIN for jsonb/arrays/FTS. <code>CREATE INDEX CONCURRENTLY</code> in prod.</div></div>
+  <div class="cheat-row"><div><strong>Debug a slow query</strong></div><div><code>EXPLAIN (ANALYZE, BUFFERS)</code> → Seq Scan? bad row estimates? Sort node? → fix index/stats → re-measure.</div></div>
+  <div class="cheat-row"><div><strong>Pagination</strong></div><div>APIs/feeds → keyset: index <code>(created_at DESC, id DESC)</code>, <code>WHERE (created_at,id) &lt; ($1,$2) LIMIT 21</code>. OFFSET only for small/admin lists.</div></div>
+  <div class="cheat-row"><div><strong>N+1 fix</strong></div><div>One JOIN / <code>ANY($ids)</code> / <code>jsonb_agg</code> / ORM eager load. Count queries per request in dev.</div></div>
+  <div class="cheat-row"><div><strong>Search</strong></div><div><code>tsvector</code> generated column + GIN + <code>plainto_tsquery</code> + <code>ts_rank</code>. External engine only when native FTS outgrows you.</div></div>
+  <div class="cheat-row"><div><strong>Prod slow?</strong></div><div><code>pg_stat_statements</code> (top slow), <code>pg_stat_activity</code> (waits/locks now), <code>pg_stat_user_indexes</code> (unused → drop).</div></div>
+  <div class="cheat-row"><div><strong>Migrations</strong></div><div>Expand → migrate/backfill → contract. Concurrent indexes. Never one-shot NOT NULL / type change on big tables.</div></div>
+  <div class="cheat-row"><div><strong>Error codes</strong></div><div><code>23505</code> unique · <code>23503</code> FK · <code>23514</code> check · <code>40P01</code> deadlock (retry tx) · <code>40001</code> serialization (retry tx).</div></div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. “Can user X refund orders?” is awkward to query because users.roles is a comma string. The relational fix?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true">Join tables: user_roles + role_permissions + permissions, queried with EXISTS</button>
+      <button type="button" class="quiz-opt" data-correct="false">Add <code>LIKE '%refund%'</code> and cache the string in Redis</button>
+      <button type="button" class="quiz-opt" data-correct="false">One boolean column per permission on users</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Many-to-many join tables with composite PKs: queryable, constraint-checked, extensible. Booleans-per-permission = a migration per new permission."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. Safest production migration order for adding a required column to a 50M-row table?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">ALTER TABLE … ADD COLUMN … NOT NULL DEFAULT 'x' in one deploy</button>
+      <button type="button" class="quiz-opt" data-correct="true">Add nullable → backfill in batches → SET NOT NULL (expand → migrate → contract)</button>
+      <button type="button" class="quiz-opt" data-correct="false">Drop and recreate the table during a weekend window</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Each step is short-locking and reversible. One-shot changes hold ACCESS EXCLUSIVE locks and can stall/block all traffic on big tables."></p>
+  </div>
+
+  <div class="callout good"><strong>You've covered the mid-level backend SQL core</strong><p>Modeling, query patterns, safe writes, transactions, indexes, pagination, search and migrations. Next step: apply one pattern per week in real code — keyset pagination for a feed, an upsert for a sync job, <code>EXPLAIN ANALYZE</code> on your slowest endpoint — and re-run the interview drills from memory.</p></div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="playbook" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="05-performance-and-patterns.html"><small>Previous</small>← Performance patterns</a>
+  <a class="next" href="../index.html"><small>Finish</small>Back to all lessons ↑</a>
+</nav>
+</main>
+
+<footer>Lesson 6 · Backend playbook · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="05-performance-and-patterns.html"><span class="bn-icon" aria-hidden="true">←</span>Prev</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

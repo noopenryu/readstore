@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="PostgreSQL performance patterns for backend engineers: keyset vs offset pagination, killing N+1, JSONB querying, full-text search, and pg_stat admin queries.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 5 · Performance patterns — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 5 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="06-backend-playbook.html" class="hide-sm">Next</a><a href="06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 5 · Performance patterns</p>
+<article>
+  <h1>Performance patterns: pagination, JSONB &amp; search</h1>
+  <p class="lead">The patterns that separate “works on my seed data” from production: pagination that stays fast at page 10,000, JSONB you can actually query, search without a new service, and the admin queries to run when everything is slow.</p>
+  <div class="meta-row"><span class="tag">~30 min</span><span class="tag">Focus: keyset · N+1 · FTS · pg_stat</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#paging">Pagination: OFFSET vs keyset</a></li>
+      <li><a href="#nplus1">Killing the N+1 query</a></li>
+      <li><a href="#jsonb">JSONB querying that stays fast</a></li>
+      <li><a href="#fts">Full-text search in PostgreSQL</a></li>
+      <li><a href="#admin">Admin queries: pg_stat when prod is slow</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="paging">1 · Pagination: OFFSET vs keyset (cursor)</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th></th><th><code>OFFSET / LIMIT</code></th><th>Keyset (cursor)</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Page 1</strong></td><td>Fast</td><td>Fast</td></tr>
+      <tr><td><strong>Page 10,000</strong></td><td>Scans + discards 200k rows first — gets slower the deeper you go</td><td>Index seeks straight to the cursor — constant time</td></tr>
+      <tr><td><strong>Under inserts</strong></td><td>Rows shift between pages → duplicates/skips</td><td>Stable: “after this row” is well-defined</td></tr>
+      <tr><td><strong>“Jump to page 437”</strong></td><td>✓</td><td>✗ (prev/next navigation only)</td></tr>
+      <tr><td><strong>Needs</strong></td><td>Nothing special</td><td>Stable, unique sort key + matching index</td></tr>
+    </tbody>
+  </table></div>
+  <pre><code><span class="c">-- OFFSET version (fine for small/admin lists, painful deep pages):</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> orders
+<span class="k">ORDER BY</span> created_at <span class="k">DESC</span>, id <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">20</span> <span class="k">OFFSET</span> <span class="n">200000</span>;  <span class="c">-- throws away 200k rows first!</span>
+
+<span class="c">-- Keyset version: cursor = (created_at, id) of the last row served.</span>
+<span class="c">-- Pair it with an index on (created_at DESC, id DESC).</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> orders
+<span class="k">WHERE</span> (created_at, id) &lt; ($1, $2)   <span class="c">-- “strictly after the cursor”</span>
+<span class="k">ORDER BY</span> created_at <span class="k">DESC</span>, id <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">21</span>;  <span class="c">-- fetch 21: row 21 tells you “there is a next page”</span></code></pre>
+  <div class="callout tip"><strong>Always make the sort key unique</strong><p><code>created_at</code> alone ties constantly. Append the PK (<code>ORDER BY created_at DESC, id DESC</code>) and use the same pair in the cursor comparison and the index. Encode the cursor as an opaque token (base64 of the pair) in your API.</p></div>
+
+  <h2 id="nplus1">2 · Killing the N+1 query</h2>
+  <p>The pattern: fetch 20 orders (1 query), then for each, fetch its items (20 queries), then each product (another 60…). Latency is fine locally, catastrophic in prod. Two standard fixes:</p>
+  <pre><code><span class="c">-- Fix A: one JOIN, aggregate in SQL (best for flat lists)</span>
+<span class="k">SELECT</span> o.id, o.total_cents, p.name
+<span class="k">FROM</span> orders o
+<span class="k">JOIN</span> order_items oi <span class="k">ON</span> oi.order_id = o.id
+<span class="k">JOIN</span> products p <span class="k">ON</span> p.id = oi.product_id
+<span class="k">WHERE</span> o.id = <span class="k">ANY</span>($1);  <span class="c">-- $1 = the 20 order ids</span>
+
+<span class="c">-- Fix B: one query, nested JSON assembled by Postgres</span>
+<span class="k">SELECT</span> o.id,
+       jsonb_agg(jsonb_build_object(
+         <span class="s">'product_id'</span>, oi.product_id,
+         <span class="s">'name'</span>, p.name,
+         <span class="s">'quantity'</span>, oi.quantity)) <span class="k">AS</span> items
+<span class="k">FROM</span> orders o
+<span class="k">JOIN</span> order_items oi <span class="k">ON</span> oi.order_id = o.id
+<span class="k">JOIN</span> products p <span class="k">ON</span> p.id = oi.product_id
+<span class="k">GROUP BY</span> o.id;</code></pre>
+  <p>In ORMs this usually means eager loading (<code>include</code>/<code>joinedload</code>/DataLoader-style batching) rather than lazy per-row fetches. The SQL above is what those generate — know how to write it raw so you can verify the ORM did the right thing. Diagnostic habit: turn on query logging / count queries per request in dev; N+1 shows instantly.</p>
+
+  <h2 id="jsonb">3 · JSONB querying that stays fast</h2>
+  <pre><code><span class="c">-- Operators worth memorising</span>
+<span class="c">-- attributes ? 'color'          key exists</span>
+<span class="c">-- attributes ?&gt; array['color'] any of these keys</span>
+<span class="c">-- attributes @&gt; '{"color":"red"}'  contains (GIN-indexable — Lesson 4)</span>
+<span class="c">-- attributes -&gt;&gt; 'color'       text value;  #&gt;&gt; '{a,b}' nested path</span>
+
+<span class="c">-- Generated column + B-tree: when one JSON field becomes hot</span>
+<span class="k">ALTER TABLE</span> products
+<span class="k">ADD COLUMN</span> color text <span class="k">GENERATED ALWAYS AS</span> (attributes-&gt;&gt;<span class="s">'color'</span>) <span class="k">STORED</span>;
+<span class="k">CREATE INDEX</span> products_color_idx <span class="k">ON</span> products (color);</code></pre>
+  <p>Pattern: start with <code>@&gt;</code> + GIN; if a single field becomes a hot filter/sort, promote it to a generated column with a B-tree (or a plain column at write time). JSONB that nobody indexes is a seq scan waiting to happen.</p>
+
+  <h2 id="fts">4 · Full-text search in PostgreSQL</h2>
+  <p>Before adding Elasticsearch, know what native FTS buys you: <code>tsvector</code> (normalized, weighted words) + <code>tsquery</code>, GIN-indexed, in the same transaction as your data:</p>
+  <pre><code><span class="c">-- Weighted document vector: name matters more than description</span>
+<span class="k">ALTER TABLE</span> products <span class="k">ADD COLUMN</span> search_tsv tsvector
+<span class="k">GENERATED ALWAYS AS</span> (
+  setweight(to_tsvector(<span class="s">'english'</span>, coalesce(name,<span class="s">''</span>)), <span class="s">'A'</span>) ||
+  setweight(to_tsvector(<span class="s">'english'</span>, coalesce(description,<span class="s">''</span>)), <span class="s">'B'</span>)
+) <span class="k">STORED</span>;
+<span class="k">CREATE INDEX</span> products_search_gin <span class="k">ON</span> products <span class="k">USING</span> gin (search_tsv);
+
+<span class="c">-- Search + rank results</span>
+<span class="k">SELECT</span> name,
+       ts_rank(search_tsv, q) <span class="k">AS</span> rank
+<span class="k">FROM</span> products,
+     plainto_tsquery(<span class="s">'english'</span>, $1) q
+<span class="k">WHERE</span> search_tsv @@ q
+<span class="k">ORDER BY</span> rank <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">20</span>;</code></pre>
+  <ul>
+    <li><code>@@</code> matches the query vector against the document vector; <code>plainto_tsquery</code> is the safe way to turn raw user input into a query (no syntax errors from punctuation).</li>
+    <li>Generated <code>STORED</code> columns keep the vector in sync forever — no trigger bookkeeping.</li>
+    <li>Reach for an external engine when you need typo tolerance at scale, faceting analytics, or search traffic dwarfing OLTP. Native FTS covers most “search box on products/posts” features.</li>
+  </ul>
+
+  <h2 id="admin">5 · Admin queries: pg_stat when prod is slow</h2>
+  <pre><code><span class="c">-- Slowest statements (needs pg_stat_statements extension enabled)</span>
+<span class="k">SELECT</span> query, calls, mean_exec_time, rows
+<span class="k">FROM</span> pg_stat_statements
+<span class="k">ORDER BY</span> mean_exec_time <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">10</span>;
+
+<span class="c">-- Indexes that exist but are never used → candidates to drop</span>
+<span class="k">SELECT</span> indexrelname, idx_scan
+<span class="k">FROM</span> pg_stat_user_indexes
+<span class="k">ORDER BY</span> idx_scan <span class="k">ASC</span>;
+
+<span class="c">-- What's running RIGHT now, and locking what?</span>
+<span class="k">SELECT</span> pid, state, wait_event, now() - query_start <span class="k">AS</span> duration, left(query, <span class="n">80</span>)
+<span class="k">FROM</span> pg_stat_activity
+<span class="k">WHERE</span> state != <span class="s">'idle'</span>
+<span class="k">ORDER BY</span> query_start;</code></pre>
+  <ul>
+    <li><code>pg_stat_statements</code> is the first thing to enable on any serious deployment — it's the DB's own “top slow queries” leaderboard. Normalization note: literals become <code>$1</code> placeholders, so group by shape.</li>
+    <li><code>pg_stat_activity</code> with <code>wait_event</code> distinguishes “waiting on a lock” from “burning CPU” — completely different fixes.</li>
+    <li>Dead tuples &amp; autovacuum: heavy <code>UPDATE</code>/<code>DELETE</code> churn leaves bloat that autovacuum reclaims. If a table's <code>n_dead_tup</code> keeps growing, investigate long-running transactions holding back vacuum (a classic: an idle-in-transaction connection from a leaked pool).</li>
+  </ul>
+  <div class="callout note"><strong>Connection pooling</strong><p>Each Postgres connection costs ~5–10 MB and the server degrades past a few hundred active connections. Put PgBouncer (transaction pooling mode) between app servers and Postgres, size the pool deliberately, and never hold pooled connections across external calls. Most “Postgres is slow” incidents at scale are partly this.</p></div>
+
+  <h2 id="exercise">6 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> Rewrite this page-5000 query as keyset pagination. Current: <code>SELECT * FROM orders ORDER BY created_at DESC LIMIT 20 OFFSET 100000</code>. You served the previous page ending at <code>(created_at='2026-11-01T10:00:00Z', id=9182)</code>.</p>
+  <details class="answer"><summary>Show the keyset version</summary><div class="answer-body">
+    <pre><code><span class="k">SELECT</span> * <span class="k">FROM</span> orders
+<span class="k">WHERE</span> (created_at, id) &lt; (<span class="s">'2026-11-01T10:00:00Z'</span>, <span class="n">9182</span>)
+<span class="k">ORDER BY</span> created_at <span class="k">DESC</span>, id <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">21</span>;
+<span class="c">-- Index needed: (created_at DESC, id DESC). Page 5000 costs the same as page 2.</span></code></pre>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. Why does <code>OFFSET 200000</code> get slower every page, while keyset doesn't?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true">OFFSET must scan and discard all skipped rows; keyset seeks via the index to the cursor</button>
+      <button type="button" class="quiz-opt" data-correct="false">OFFSET disables indexes entirely</button>
+      <button type="button" class="quiz-opt" data-correct="false">LIMIT 20 becomes LIMIT 200020 internally</button>
+    </div>
+    <p class="quiz-feedback" data-explain="OFFSET counts through matching rows before returning any. Keyset turns pagination into an index range condition: (created_at,id) &lt; cursor."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. One endpoint fires 1 + 60 queries. Most likely diagnosis and fix?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Missing index on the main table — add ten indexes</button>
+      <button type="button" class="quiz-opt" data-correct="true">N+1: per-row lazy fetches. Batch with one JOIN / ANY($ids) query or ORM eager loading</button>
+      <button type="button" class="quiz-opt" data-correct="false">Too many connections — raise the pool size</button>
+    </div>
+    <p class="quiz-feedback" data-explain="N+1 is a query-count problem, not an index problem. Fetch the children for all parents in one round trip (JOIN, jsonb_agg, or DataLoader batching)."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="performance" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="04-indexes-and-explain.html"><small>Previous</small>← Indexes &amp; EXPLAIN</a>
+  <a class="next" href="06-backend-playbook.html"><small>Next lesson</small>The backend playbook →</a>
+</nav>
+</main>
+
+<footer>Lesson 5 · Performance patterns · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="06-backend-playbook.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

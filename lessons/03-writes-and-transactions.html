@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="PostgreSQL writes for backend engineers: INSERT ON CONFLICT upserts, RETURNING, bulk writes, transactions, isolation levels, row locking and deadlocks.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 3 · Writes &amp; transactions — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 3 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="04-indexes-and-explain.html" class="hide-sm">Next</a><a href="06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 3 · Writes &amp; transactions</p>
+<article>
+  <h1>Writes, upserts &amp; transactions</h1>
+  <p class="lead">Creating an order, reserving stock, and charging a card must succeed or fail together. This lesson covers the write patterns behind that guarantee — and the concurrency bugs they prevent.</p>
+  <div class="meta-row"><span class="tag">~30 min</span><span class="tag">Focus: ON CONFLICT · RETURNING · isolation</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#insert">INSERT … RETURNING &amp; bulk writes</a></li>
+      <li><a href="#upsert">Upsert: INSERT … ON CONFLICT</a></li>
+      <li><a href="#tx">Transactions in backend code</a></li>
+      <li><a href="#isolation">Isolation levels &amp; MVCC (the practical view)</a></li>
+      <li><a href="#locking">Row locks, deadlocks, optimistic locking</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="insert">1 · INSERT … RETURNING &amp; bulk writes</h2>
+  <pre><code><span class="c">-- Create an order and get its id back in one round trip</span>
+<span class="k">INSERT INTO</span> orders (user_id, total_cents)
+<span class="k">VALUES</span> ($1, $2)
+<span class="k">RETURNING</span> id, created_at;</code></pre>
+  <p><code>RETURNING</code> works on <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code>. It saves a separate <code>SELECT</code> (and a race where another transaction changes the row in between). In app code, bind parameters (<code>$1</code>) — never interpolate user values into SQL strings.</p>
+  <pre><code><span class="c">-- Bulk insert lines for that order: one statement, not N round trips</span>
+<span class="k">INSERT INTO</span> order_items (order_id, product_id, quantity, unit_price_cents)
+<span class="k">VALUES</span> ($1, $2, $3, $4), ($1, $5, $6, $7), ($1, $8, $9, $10)
+<span class="k">RETURNING</span> product_id, quantity;</code></pre>
+  <p>For imports/ETL beyond a few thousand rows, prefer <code>COPY</code> over multi-row <code>INSERT</code> — it's dramatically faster. ORM “save in a loop” is the classic N+1-on-writes; batch it.</p>
+  <pre><code><span class="c">-- Atomic stock decrement: succeeds only if enough stock remains</span>
+<span class="k">UPDATE</span> products
+<span class="k">SET</span> stock = stock - $2
+<span class="k">WHERE</span> id = $1 <span class="k">AND</span> stock &gt;= $2
+<span class="k">RETURNING</span> stock;
+<span class="c">-- Zero rows returned = insufficient stock. No SELECT-then-UPDATE race.</span></code></pre>
+
+  <h2 id="upsert">2 · Upsert: INSERT … ON CONFLICT</h2>
+  <p>The pattern behind idempotent sign-ups, sync jobs, and “create or update settings”: try to insert; on a unique-conflict, update instead. Requires a UNIQUE constraint/index to conflict <em>on</em>.</p>
+  <pre><code><span class="c">-- Register-or-update a user by email, atomically</span>
+<span class="k">INSERT INTO</span> users (email, password_hash)
+<span class="k">VALUES</span> ($1, $2)
+<span class="k">ON CONFLICT</span> (email) <span class="k">DO UPDATE SET</span>
+  password_hash = EXCLUDED.password_hash
+<span class="k">RETURNING</span> id;
+
+<span class="c">-- Or ignore duplicates entirely (sync/imports):</span>
+<span class="k">INSERT INTO</span> products (sku, name, price_cents)
+<span class="k">VALUES</span> ($1, $2, $3)
+<span class="k">ON CONFLICT</span> (sku) <span class="k">DO NOTHING</span>;</code></pre>
+  <ul>
+    <li><code>EXCLUDED.col</code> refers to the value proposed for insertion.</li>
+    <li><code>ON CONFLICT … DO UPDATE</code> still needs the conflict target to match a real UNIQUE index — including partial/expression indexes (name them with <code>ON CONFLICT (col) WHERE …</code> matching the index predicate).</li>
+    <li>Guard the update side: <code>… DO UPDATE SET … WHERE users.created_at &lt; now()</code>-style predicates prevent overwriting rows you shouldn't touch.</li>
+  </ul>
+  <div class="callout tip"><strong>Idempotency keys (preview of Lesson 6)</strong><p>Store the client's idempotency key in a UNIQUE column alongside the result. Retried requests hit <code>ON CONFLICT DO NOTHING</code> and return the original response instead of creating a second order. This is the write-side pattern behind most payment APIs.</p></div>
+
+  <h2 id="tx">3 · Transactions in backend code</h2>
+  <pre><code><span class="k">BEGIN</span>;
+  <span class="c">-- 1. decrement stock (only if available, above)</span>
+  <span class="c">-- 2. insert order + items</span>
+  <span class="c">-- 3. insert payment record</span>
+<span class="k">COMMIT</span>;   <span class="c">-- or ROLLBACK: nothing above persists</span></code></pre>
+  <p>Rules that matter to backend engineers:</p>
+  <ul>
+    <li><strong>Keep transactions short.</strong> Holding one open across an HTTP call to another service blocks other transactions' locks and bloats the DB. Do external calls <em>outside</em>, then write in one quick transaction.</li>
+    <li><strong>One connection per transaction.</strong> With a connection pooler (PgBouncer), pin the connection for the transaction's lifetime — don't let the pool hand the next statement to a different backend.</li>
+    <li><strong>Retries must be safe.</strong> A failed <code>COMMIT</code> may have succeeded server-side (network ambiguity). Retrying blindly duplicates orders — hence idempotency keys + upserts.</li>
+    <li><strong>Savepoints</strong> (<code>SAVEPOINT</code> / ORM nested transactions) let one sub-step fail without aborting everything — useful for bulk imports where you skip bad rows.</li>
+  </ul>
+
+  <h2 id="isolation">4 · Isolation levels &amp; MVCC (the practical view)</h2>
+  <p>PostgreSQL uses MVCC: readers see a snapshot and (mostly) don't block writers. Isolation levels decide <em>which</em> snapshot. The practical table:</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Level</th><th>What you can see</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td><code>READ COMMITTED</code> (default)</td><td>Each statement sees data committed before it started. Possible: non-repeatable reads, phantoms.</td><td>~99% of app transactions. Start here; justify anything else.</td></tr>
+      <tr><td><code>REPEATABLE READ</code></td><td>Whole transaction sees one snapshot from its first statement.</td><td>Report consistency; multi-statement reads that must agree with each other.</td></tr>
+      <tr><td><code>SERIALIZABLE</code></td><td>As if transactions ran one-by-one. DB may abort you with a serialization error — retry.</td><td>Money-critical invariants. Powerful, but you must implement retries.</td></tr>
+    </tbody>
+  </table></div>
+  <pre><code><span class="c">-- Explicit, when you need it (per transaction):</span>
+<span class="k">BEGIN ISOLATION LEVEL REPEATABLE READ</span>;
+<span class="c">-- …</span>
+<span class="k">COMMIT</span>;</code></pre>
+  <div class="callout warn"><strong>The anomaly READ COMMITTED allows</strong><p>Two statements reading “total stock” then “reserve item” can interleave with another transaction's update between them, so your second read may disagree with your first. If that matters, that's what <code>REPEATABLE READ</code>, row locks (<code>SELECT … FOR UPDATE</code>), or atomic conditional <code>UPDATE</code> (stock example above) are for — pick the smallest hammer that preserves your invariant.</p></div>
+
+  <h2 id="locking">5 · Row locks, deadlocks, optimistic locking</h2>
+  <h3>Pessimistic: lock the row you need</h3>
+  <pre><code><span class="k">BEGIN</span>;
+<span class="k">SELECT</span> * <span class="k">FROM</span> products <span class="k">WHERE</span> id = $1 <span class="k">FOR UPDATE</span>;
+<span class="c">-- concurrent FOR UPDATE on this row now waits for us</span>
+<span class="c">-- check stock in code, decrement, ...</span>
+<span class="k">COMMIT</span>;</code></pre>
+  <p><code>FOR UPDATE</code> locks rows until commit. Variants: <code>FOR SHARE</code> (shared lock — multiple readers, blocks writers), <code>FOR UPDATE SKIP LOCKED</code> (queue/worker pattern: take the next unclaimed job — very common in backends):</p>
+  <pre><code><span class="c">-- Job queue claim: grab one pending job, skip rows others locked</span>
+<span class="k">UPDATE</span> jobs
+<span class="k">SET</span> status = <span class="s">'running'</span>, locked_at = now()
+<span class="k">WHERE</span> id = (<span class="k">SELECT</span> id <span class="k">FROM</span> jobs
+              <span class="k">WHERE</span> status = <span class="s">'pending'</span>
+              <span class="k">ORDER BY</span> created_at
+              <span class="k">FOR UPDATE SKIP LOCKED LIMIT</span> <span class="n">1</span>)
+<span class="k">RETURNING</span> *;</code></pre>
+  <h3>Deadlocks: prevent by consistent ordering</h3>
+  <p>If transaction A locks product 1 then 2, while B locks 2 then 1, PostgreSQL detects the cycle and aborts one (<code>40P01 deadlock_detected</code>). Your connection must retry. Prevention: always lock rows in the same order (e.g. <code>ORDER BY id</code> when locking multiple rows):</p>
+  <pre><code><span class="k">SELECT</span> * <span class="k">FROM</span> products
+<span class="k">WHERE</span> id <span class="k">IN</span> ($1, $2, $3)
+<span class="k">ORDER BY</span> id
+<span class="k">FOR UPDATE</span>;  <span class="c">-- consistent global order = far fewer deadlocks</span></code></pre>
+  <h3>Optimistic: the <code>version</code> column</h3>
+  <p>For low-contention edits (update a profile, edit a document), locking is wasteful. Instead compare-and-swap:</p>
+  <pre><code><span class="c">-- Succeeds only if nobody changed the row since we read it (version=3)</span>
+<span class="k">UPDATE</span> orders
+<span class="k">SET</span> status = <span class="s">'paid'</span>, version = version + <span class="n">1</span>, updated_at = now()
+<span class="k">WHERE</span> id = $1 <span class="k">AND</span> version = $2
+<span class="k">RETURNING</span> version;
+<span class="c">-- 0 rows → conflict: re-read, tell the user, or retry with fresh version</span></code></pre>
+  <div class="callout note"><strong>Which one?</strong><p>Short, contended critical sections (stock, balances, queue claims) → pessimistic locks or atomic conditional updates. Long-lived user edits (forms open for minutes) → optimistic <code>version</code>. Never hold <code>FOR UPDATE</code> locks across user think-time or external API calls.</p></div>
+
+  <h2 id="exercise">6 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> Write the upsert for a settings table <code>user_settings(user_id PK, theme text, updated_at timestamptz)</code>: insert a new theme, or update theme + <code>updated_at</code> if the user already has one. Return the row.</p>
+  <details class="answer"><summary>Show the upsert</summary><div class="answer-body">
+    <pre><code><span class="k">INSERT INTO</span> user_settings (user_id, theme)
+<span class="k">VALUES</span> ($1, $2)
+<span class="k">ON CONFLICT</span> (user_id) <span class="k">DO UPDATE SET</span>
+  theme = EXCLUDED.theme,
+  updated_at = now()
+<span class="k">RETURNING</span> *;</code></pre>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. Decrementing stock safely under concurrency — best single statement?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">SELECT stock, subtract in app code, UPDATE stock unconditionally</button>
+      <button type="button" class="quiz-opt" data-correct="true"><code>UPDATE products SET stock = stock - $2 WHERE id = $1 AND stock &gt;= $2 RETURNING stock</code></button>
+      <button type="button" class="quiz-opt" data-correct="false">Set isolation to SERIALIZABLE for the whole app</button>
+    </div>
+    <p class="quiz-feedback" data-explain="The conditional UPDATE is atomic and self-checking: zero rows back means insufficient stock. The SELECT-then-UPDATE version races."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. Your transaction keeps dying with <code>40P01</code>. What is it and what's the first fix?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true">Deadlock — PostgreSQL aborted one victim. Prevent by locking rows in a consistent order (e.g. ORDER BY id), and retry the transaction.</button>
+      <button type="button" class="quiz-opt" data-correct="false">Connection limit reached — add more connections</button>
+      <button type="button" class="quiz-opt" data-correct="false">Unique violation — remove the constraint</button>
+    </div>
+    <p class="quiz-feedback" data-explain="40P01 = deadlock_detected. Consistent lock ordering prevents most; the aborted transaction must be retried as a whole."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="writes" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="02-queries-in-depth.html"><small>Previous</small>← Queries in depth</a>
+  <a class="next" href="04-indexes-and-explain.html"><small>Next lesson</small>Indexes &amp; EXPLAIN →</a>
+</nav>
+</main>
+
+<footer>Lesson 3 · Writes &amp; transactions · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="04-indexes-and-explain.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

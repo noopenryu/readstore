@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="PostgreSQL queries for backend engineers: JOINs, aggregation pitfalls, CTEs, subqueries and window functions with production examples.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 2 · Queries in depth — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23336791'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 2 of 6</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="03-writes-and-transactions.html" class="hide-sm">Next</a><a href="06-backend-playbook.html#cheat-sheet" class="hide-sm">Cheat sheet</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Lesson 2 · Queries in depth</p>
+<article>
+  <h1>Queries in depth: joins, aggregation &amp; windows</h1>
+  <p class="lead">Dashboards, reports, “top customers this month” endpoints — backend work is mostly these queries. This lesson covers the ones that trip up mid-level engineers: JOIN fan-out, <code>GROUP BY</code> surprises, and window functions.</p>
+  <div class="meta-row"><span class="tag">~35 min</span><span class="tag">Uses: users · orders · order_items · products</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#joins">JOINs — and the fan-out trap</a></li>
+      <li><a href="#agg">Aggregation without double-counting</a></li>
+      <li><a href="#cte">CTEs: readable multi-step queries</a></li>
+      <li><a href="#window">Window functions — the backend superpower</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="joins">1 · JOINs — and the fan-out trap</h2>
+  <pre><code><span class="c">-- Orders with their buyer, oldest first</span>
+<span class="k">SELECT</span> o.id, o.status, o.total_cents, o.created_at,
+       u.email <span class="k">AS</span> buyer_email
+<span class="k">FROM</span> orders o
+<span class="k">JOIN</span> users u <span class="k">ON</span> u.id = o.user_id
+<span class="k">WHERE</span> o.status = <span class="s">'paid'</span>
+<span class="k">ORDER BY</span> o.created_at <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">20</span>;</code></pre>
+  <p><code>INNER JOIN</code> keeps matching rows on both sides. <code>LEFT JOIN</code> keeps every left row, filling <code>NULL</code> where there's no match — that's how you list <em>all</em> users including those who never ordered:</p>
+  <pre><code><span class="c">-- Users and how many orders each placed (0 for users with none)</span>
+<span class="k">SELECT</span> u.email, <span class="k">count</span>(o.id) <span class="k">AS</span> order_count
+<span class="k">FROM</span> users u
+<span class="k">LEFT JOIN</span> orders o <span class="k">ON</span> o.user_id = u.id
+<span class="k">GROUP BY</span> u.id, u.email
+<span class="k">ORDER BY</span> order_count <span class="k">DESC</span>;</code></pre>
+  <div class="callout warn"><strong>Fan-out: the #1 aggregation bug</strong><p>Joining two one-to-many tables multiplies rows. If you join <code>orders → order_items → products</code> and then <code>count(*)</code> “orders”, you counted <em>items</em>, not orders. <code>count(DISTINCT o.id)</code> patches the symptom; structuring into CTEs (below) fixes the cause. Always ask: <em>“how many rows does this join produce per entity?”</em></p></div>
+  <pre><code><span class="c">-- The silent bug: this counts item rows, not orders</span>
+<span class="k">SELECT</span> count(*) <span class="k">AS</span> wrong_count, count(<span class="k">DISTINCT</span> o.id) <span class="k">AS</span> right_count
+<span class="k">FROM</span> orders o <span class="k">JOIN</span> order_items oi <span class="k">ON</span> oi.order_id = o.id;</code></pre>
+
+  <h2 id="agg">2 · Aggregation without double-counting</h2>
+  <pre><code><span class="c">-- Revenue by month (paid/shipped only), biggest month first</span>
+<span class="k">SELECT</span> date_trunc(<span class="s">'month'</span>, created_at) <span class="k">AS</span> month,
+       count(*) <span class="k">AS</span> orders,
+       sum(total_cents) / <span class="n">100.0</span> <span class="k">AS</span> revenue
+<span class="k">FROM</span> orders
+<span class="k">WHERE</span> status <span class="k">IN</span> (<span class="s">'paid'</span>, <span class="s">'shipped'</span>)
+<span class="k">GROUP BY</span> <span class="n">1</span>
+<span class="k">HAVING</span> sum(total_cents) &gt; <span class="n">0</span>
+<span class="k">ORDER BY</span> month <span class="k">DESC</span>;</code></pre>
+  <ul>
+    <li><code>WHERE</code> filters rows <em>before</em> grouping; <code>HAVING</code> filters groups <em>after</em>. “Only months with revenue” is <code>HAVING</code>.</li>
+    <li><code>GROUP BY 1</code> groups by the first select item — handy, but prefer explicit names in code you keep.</li>
+    <li><code>sum(total_cents) / 100.0</code> — dividing by an integer would truncate. The <code>.0</code> forces numeric division.</li>
+    <li><code>count(*)</code> counts rows; <code>count(o.id)</code> counts non-NULLs (matters after a LEFT JOIN, as above).</li>
+  </ul>
+  <pre><code><span class="c">-- Conditional aggregation: pivot without CASE gymnastics in app code</span>
+<span class="k">SELECT</span>
+  count(*) <span class="k">FILTER</span> (<span class="k">WHERE</span> status = <span class="s">'paid'</span>) <span class="k">AS</span> paid_orders,
+  count(*) <span class="k">FILTER</span> (<span class="k">WHERE</span> status = <span class="s">'cancelled'</span>) <span class="k">AS</span> cancelled_orders
+<span class="k">FROM</span> orders;</code></pre>
+  <p><code>FILTER (WHERE …)</code> is PostgreSQL-specific and perfect for dashboards — one scan, many metrics. It won't appear in generic SQL tutorials, which is exactly why it's worth knowing.</p>
+
+  <h2 id="cte">3 · CTEs — readable multi-step queries</h2>
+  <p>A CTE (<code class="inline">WITH …</code>) names a step in your query. Better than nested subqueries for anything beyond one level, and reviewers can follow it on a phone-sized diff:</p>
+  <pre><code><span class="c">-- Top 5 spenders this month, with order counts</span>
+<span class="k">WITH</span> paid <span class="k">AS</span> (
+  <span class="k">SELECT</span> user_id, total_cents
+  <span class="k">FROM</span> orders
+  <span class="k">WHERE</span> status <span class="k">IN</span> (<span class="s">'paid'</span>, <span class="s">'shipped'</span>)
+    <span class="k">AND</span> created_at &gt;= date_trunc(<span class="s">'month'</span>, now())
+),
+per_user <span class="k">AS</span> (
+  <span class="k">SELECT</span> user_id, count(*) <span class="k">AS</span> orders, sum(total_cents) <span class="k">AS</span> spent_cents
+  <span class="k">FROM</span> paid
+  <span class="k">GROUP BY</span> user_id
+)
+<span class="k">SELECT</span> u.email, p.orders, p.spent_cents / <span class="n">100.0</span> <span class="k">AS</span> spent
+<span class="k">FROM</span> per_user p
+<span class="k">JOIN</span> users u <span class="k">ON</span> u.id = p.user_id
+<span class="k">ORDER BY</span> p.spent_cents <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">5</span>;</code></pre>
+  <p>PostgreSQL 12+ inlines CTEs by default (it may materialize only if you write <code>MATERIALIZED</code>), so readable ≠ slow. Reach for a CTE whenever a query needs “first compute X per group, then join it back” — that's the fan-out-proof pattern.</p>
+
+  <h2 id="window">4 · Window functions — the backend superpower</h2>
+  <p>Window functions compute over a <em>partition</em> (group) of rows without collapsing them into one row per group — unlike <code>GROUP BY</code>. Three patterns cover 90% of backend use:</p>
+  <h3>a) Latest row per group</h3>
+  <pre><code><span class="c">-- Most recent order for each user (a classic interview + API task)</span>
+<span class="k">SELECT</span> *
+<span class="k">FROM</span> (
+  <span class="k">SELECT</span> o.*,
+         row_number() <span class="k">OVER</span> (<span class="k">PARTITION BY</span> user_id
+                               <span class="k">ORDER BY</span> created_at <span class="k">DESC</span>) <span class="k">AS</span> rn
+  <span class="k">FROM</span> orders o
+) latest
+<span class="k">WHERE</span> rn = <span class="n">1</span>;</code></pre>
+  <p><code>DISTINCT ON</code> is the shorter PostgreSQL idiom for exactly this:</p>
+  <pre><code><span class="k">SELECT DISTINCT ON</span> (user_id) *
+<span class="k">FROM</span> orders
+<span class="k">ORDER BY</span> user_id, created_at <span class="k">DESC</span>;  <span class="c">-- DISTINCT ON exprs must match leading ORDER BY</span></code></pre>
+  <h3>b) Rank / top-N per group</h3>
+  <pre><code><span class="c">-- Top 3 products by units sold, per order status bucket is overkill —</span>
+<span class="c">-- here: best-selling products overall, ranked</span>
+<span class="k">SELECT</span> p.name,
+       sum(oi.quantity) <span class="k">AS</span> units,
+       rank() <span class="k">OVER</span> (<span class="k">ORDER BY</span> sum(oi.quantity) <span class="k">DESC</span>) <span class="k">AS</span> rnk
+<span class="k">FROM</span> order_items oi
+<span class="k">JOIN</span> products p <span class="k">ON</span> p.id = oi.product_id
+<span class="k">GROUP BY</span> p.id, p.name
+<span class="k">ORDER BY</span> units <span class="k">DESC</span>
+<span class="k">LIMIT</span> <span class="n">10</span>;</code></pre>
+  <p><code>rank()</code> skips numbers after ties (1,1,3); <code>dense_rank()</code> doesn't (1,1,2); <code>row_number()</code> never ties (1,2,3 — arbitrary order within ties). Pick deliberately.</p>
+  <h3>c) Running totals &amp; neighbours</h3>
+  <pre><code><span class="c">-- Running revenue + previous order's total, chronological</span>
+<span class="k">SELECT</span> created_at, total_cents,
+       sum(total_cents) <span class="k">OVER</span> (<span class="k">ORDER BY</span> created_at
+                                  <span class="k">ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</span>) <span class="k">AS</span> running_cents,
+       lag(total_cents) <span class="k">OVER</span> (<span class="k">ORDER BY</span> created_at) <span class="k">AS</span> prev_cents
+<span class="k">FROM</span> orders
+<span class="k">WHERE</span> status <span class="k">IN</span> (<span class="s">'paid'</span>, <span class="s">'shipped'</span>);</code></pre>
+  <div class="callout note"><strong>Window vs GROUP BY — when to use which</strong><p>Need one row per group → <code>GROUP BY</code>. Need every row <em>plus</em> a per-group value → window function. Trying to squeeze “latest per group” out of <code>GROUP BY</code> + <code>max(created_at)</code> joins is the painful path; <code>row_number()</code>/<code>DISTINCT ON</code> exists for this.</p></div>
+  <p>Also worth knowing: <code>EXISTS</code> beats <code>IN (SELECT …)</code> or a join just to test presence, and <code>NOT EXISTS</code> is the correct way to say “users who never ordered” (NULL-safe, unlike <code>NOT IN</code>):</p>
+  <pre><code><span class="k">SELECT</span> u.email
+<span class="k">FROM</span> users u
+<span class="k">WHERE NOT EXISTS</span> (<span class="k">SELECT</span> <span class="n">1</span> <span class="k">FROM</span> orders o <span class="k">WHERE</span> o.user_id = u.id);</code></pre>
+
+  <h2 id="exercise">5 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> Write one query: for each user, their <em>second</em> most recent paid order. (Hint: reuse the <code>row_number()</code> pattern with <code>rn = 2</code>, filtering <code>status IN ('paid','shipped')</code> inside.)</p>
+  <details class="answer"><summary>Show the query</summary><div class="answer-body">
+    <pre><code><span class="k">SELECT</span> *
+<span class="k">FROM</span> (
+  <span class="k">SELECT</span> o.*,
+         row_number() <span class="k">OVER</span> (<span class="k">PARTITION BY</span> user_id
+                               <span class="k">ORDER BY</span> created_at <span class="k">DESC</span>) <span class="k">AS</span> rn
+  <span class="k">FROM</span> orders o
+  <span class="k">WHERE</span> o.status <span class="k">IN</span> (<span class="s">'paid'</span>, <span class="s">'shipped'</span>)
+) s
+<span class="k">WHERE</span> rn = <span class="n">2</span>;</code></pre>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. After joining orders to order_items, <code>count(*)</code> suddenly overcounts orders. Why?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">PostgreSQL duplicates rows for indexing</button>
+      <button type="button" class="quiz-opt" data-correct="true">Fan-out: each order becomes as many rows as it has items</button>
+      <button type="button" class="quiz-opt" data-correct="false">count(*) is broken; always use count(id)</button>
+    </div>
+    <p class="quiz-feedback" data-explain="One-to-many joins multiply rows. Aggregate each entity in its own CTE first, then join the aggregates — or count DISTINCT as a patch."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. “Latest order per user” — cleanest PostgreSQL approach?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true"><code>row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC)</code> filtered to 1, or <code>DISTINCT ON (user_id)</code></button>
+      <button type="button" class="quiz-opt" data-correct="false">GROUP BY user_id with max(id) and hope ids are chronological</button>
+      <button type="button" class="quiz-opt" data-correct="false">Fetch all orders in app code and keep the last one per user</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Window functions / DISTINCT ON express “latest per group” directly. The app-code version ships the whole table over the wire."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="queries" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="01-modeling-and-types.html"><small>Previous</small>← Modeling &amp; types</a>
+  <a class="next" href="03-writes-and-transactions.html"><small>Next lesson</small>Writes &amp; transactions →</a>
+</nav>
+</main>
+
+<footer>Lesson 2 · Queries in depth · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="03-writes-and-transactions.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html#cheat-sheet"><span class="bn-icon" aria-hidden="true">≣</span>Cheat sheet</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>
