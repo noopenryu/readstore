@@ -46,7 +46,8 @@ python3 -m http.server 8000
 ```
 index.html                  home, curriculum, search, progress
 lessons/*.html              the six lessons
-assets/css/style.css        mobile-first styles (light + dark)
+assets/css/home.css         home-page styles (mobile-first)
+assets/css/style.css        lesson-page styles (light + dark)
 assets/js/main.js           copy buttons, quizzes, progress, search
 ```
 
