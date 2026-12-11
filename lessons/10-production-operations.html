@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Senior PostgreSQL production operations: declarative partitioning, config tuning arithmetic, pg_stat_statements and wait events, backup/PITR, upgrades, row-level security, and incident runbooks.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 10 · Production operations — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%232f5d82'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 10 of 10 · Senior track</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="#exercise" class="hide-sm">Exercise</a><a href="../index.html" class="hide-sm">All lessons</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Senior deep dive · Lesson 10 · Production operations</p>
+<article>
+  <h1>Production operations: partitioning, tuning, backup &amp; incidents</h1>
+  <p class="lead">The final senior layer: scale a huge table without heroics, tune with arithmetic instead of voodoo, prove backups work, and triage a live incident with the right three queries.</p>
+  <div class="meta-row"><span class="tag">~45 min</span><span class="tag">Senior track 4 of 4</span><span class="tag">Roadmap: <a href="../docs/senior-roadmap.md">senior-roadmap.md</a></span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#partitioning">Declarative partitioning</a></li>
+      <li><a href="#tuning">Configuration tuning (the arithmetic)</a></li>
+      <li><a href="#observability">Observability: where did the time go?</a></li>
+      <li><a href="#backup">Backup, PITR &amp; upgrades</a></li>
+      <li><a href="#security">Security: privileges &amp; row-level security</a></li>
+      <li><a href="#runbooks">Incident runbooks</a></li>
+      <li><a href="#exercise">Exercise + quiz + senior checklist</a></li>
+    </ol>
+  </details>
+
+  <h2 id="partitioning">1 · Declarative partitioning</h2>
+  <pre><code><span class="k">CREATE TABLE</span> events (
+  id          bigint <span class="k">GENERATED ALWAYS AS IDENTITY</span>,
+  tenant_id   uuid <span class="k">NOT NULL</span>,
+  kind        text <span class="k">NOT NULL</span>,
+  created_at  timestamptz <span class="k">NOT NULL</span>,
+  payload     jsonb <span class="k">NOT NULL</span>,
+  <span class="k">PRIMARY KEY</span> (created_at, id)   <span class="c">-- partition key MUST be in the PK/unique</span>
+) <span class="k">PARTITION BY RANGE</span> (created_at);
+
+<span class="k">CREATE TABLE</span> events_2026_11 <span class="k">PARTITION OF</span> events
+  <span class="k">FOR VALUES FROM</span> (<span class="s">'2026-11-01'</span>) <span class="k">TO</span> (<span class="s">'2026-12-01'</span>);</code></pre>
+  <ul>
+    <li><strong>Partition pruning:</strong> queries filtering on the partition key only touch matching partitions. Queries that don't filter on it touch all — partitioning is a contract with your query patterns.</li>
+    <li><strong>Retention:</strong> drop a month with <code>ALTER TABLE … DETACH PARTITION</code> (+ drop) instead of a giant DELETE that generates bloat and WAL for weeks.</li>
+    <li><strong>Uniqueness must include the key</strong> (above): a unique index on a partitioned table has to contain the partition columns, because uniqueness is only enforceable per-partition. Business keys spanning partitions need this redesigned consciously.</li>
+    <li>Indexes on the parent are created per-partition automatically. Moving a row across partitions = delete+insert under the hood (avoid designing for frequent key updates).</li>
+    <li>Reach for it when: huge time-series/events, retention by age, or partition-prunable hot queries. Below that, it's operational overhead (many partitions also slow planning/DLL churn — don't partition a 10k-row table “for scale”).</li>
+  </ul>
+
+  <h2 id="tuning">2 · Configuration tuning (the arithmetic)</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Knob</th><th>Sane reasoning</th><th>Trap</th></tr></thead>
+    <tbody>
+      <tr><td><code>shared_buffers</code></td><td>~25% of RAM is a starting heuristic for a dedicated server (managed services pre-tune); the OS page cache does the rest.</td><td>“50%!” cargo-culting starves the OS cache that WAL/checkpoint IO depends on.</td></tr>
+      <tr><td><code>effective_cache_size</code></td><td>Tell the planner how much memory is cacheable in total (<code>shared_buffers</code> + OS cache) — biases index vs seq scan choices realistically.</td><td>It's a planner hint, not an allocation.</td></tr>
+      <tr><td><code>work_mem</code></td><td>Per sort/hash per operation. Budget = <code>work_mem</code> × concurrent sorts across all sessions.</td><td>Setting 1&nbsp;GB “to make queries fast” × 100 sessions = OOM. Raise it for known batch/report roles, not globally.</td></tr>
+      <tr><td><code>checkpoint_timeout</code> / <code>max_wal_size</code></td><td>Spread checkpoints: bigger WAL allowance between checkpoints smooths IO spikes.</td><td>Too huge → long crash recovery, huge WAL bursts on failure.</td></tr>
+      <tr><td><code>random_page_cost</code></td><td>Default 4 assumes spinning disks; ~1.1 reflects SSD everywhere modern.</td><td>Tweaking it to force a plan you “like” hides the real stats/index problem (Lesson 8).</td></tr>
+      <tr><td><code>statement_timeout</code>, <code>idle_in_transaction_session_timeout</code></td><td>Safety rails: runaway queries and zombie transactions die by policy, not by 3am heroics.</td><td>Absent entirely is the most common prod config gap.</td></tr>
+    </tbody>
+  </table></div>
+  <p>Rule: change one knob, based on a measured bottleneck (wait events, §3), with a rollback note. “Tuning” from a blog post is indistinguishable from superstition.</p>
+
+  <h2 id="observability">3 · Observability: where did the time go?</h2>
+  <ul>
+    <li><strong><code>pg_stat_statements</code></strong> — normalised statement stats (calls, mean/total time, rows, shared reads/hits). Answer “which queries, in aggregate, cost us the database?” Enable via <code>shared_preload_libraries</code>; treat <code>pg_stat_statements_reset()</code> as destroying evidence.</li>
+    <li><strong>Wait events</strong> (<code>pg_stat_activity.wait_event_type/_name</code>) — is everyone waiting on <code>Lock</code>, <code>IO</code>, <code>CPU</code>, <code>LWLock</code>? That single column routes the whole investigation.</li>
+    <li><strong><code>auto_explain</code></strong> — log plans for queries slower than a threshold, automatically, in prod. (Careful: plans can contain literal parameter values — mind PII in logs.)</li>
+    <li><strong>Table/index stats</strong> — <code>pg_stat_user_tables</code> (dead tuples, autovacuum, seq scans), <code>pg_stat_user_indexes</code> (unused indexes to drop, Lesson 4).</li>
+  </ul>
+  <pre><code><span class="c">-- Top offenders by total time (the queries that actually run the DB):</span>
+<span class="k">SELECT</span> calls, round(mean_exec_time::numeric, <span class="n">1</span>) <span class="k">AS</span> mean_ms,
+       shared_blks_read, left(query, <span class="n">80</span>) <span class="k">AS</span> query
+<span class="k">FROM</span> pg_stat_statements
+<span class="k">ORDER BY</span> total_exec_time <span class="k">DESC</span> <span class="k">LIMIT</span> <span class="n">10</span>;</code></pre>
+
+  <h2 id="backup">4 · Backup, PITR &amp; upgrades</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th></th><th><code>pg_dump</code> (logical)</th><th>Base backup + WAL archiving (physical)</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Restore to</strong></td><td>Any point the dump was taken (dump-time snapshot)</td><td><strong>Any point in time</strong> (PITR): base backup + replay WAL to a target timestamp/SCN</td></tr>
+      <tr><td><strong>Speed / size at scale</strong></td><td>Slow &amp; large on multi-TB; restore re-inserts everything</td><td>Fast snapshot-style; tools: pgBackRest, Barman, cloud snapshots</td></tr>
+      <tr><td><strong>Cross-version</strong></td><td>Yes — a classic upgrade path</td><td>No — same major version (logical replication bridges majors, Lesson 9)</td></tr>
+      <tr><td><strong>Use for</strong></td><td>Small/medium DBs, per-schema exports, migrations</td><td>Serious RPO/RTO targets on large primaries</td></tr>
+    </tbody>
+  </table></div>
+  <ul>
+    <li>Define <strong>RPO</strong> (max data loss) and <strong>RTO</strong> (max downtime) before choosing tooling; “daily pg_dump” silently implies RPO ≤ 24h.</li>
+    <li><strong>An untested restore is a hope, not a backup.</strong> Schedule restore drills to a scratch instance and time them — the drill result *is* your RTO evidence.</li>
+    <li><strong>Upgrades:</strong> <code>pg_upgrade</code> (fast, same-host) or logical replication to a new-major replica then cut over (near-zero downtime, watch sequence values &amp; DDL drift, Lesson 9). <code>pg_dump</code>/restore is the slow-but-simple fallback. Extensions must have target-version builds first — check before the window, not during it.</li>
+  </ul>
+
+  <h2 id="security">5 · Security: privileges &amp; row-level security</h2>
+  <ul>
+    <li><strong>Least privilege:</strong> the app connects as a non-superuser role with only the schemas/tables it needs (<code>GRANT SELECT, INSERT, UPDATE…</code> per table). Migrations own a separate DDL role. A SQL-injection bug then can't <code>DROP</code> or read admin tables it was never granted.</li>
+    <li><strong>Row-Level Security (RLS):</strong> policies filter rows per session (<code>USING (tenant_id = current_setting('app.tenant_id')::uuid)</code>) — multi-tenant isolation enforced by the DB even if app code forgets a <code>WHERE</code>. Remember: table owners bypass RLS unless <code>FORCE ROW LEVEL SECURITY</code>; policies are a backstop, not a substitute for correct queries.</li>
+    <li><strong><code>SECURITY DEFINER</code> functions:</strong> set <code>search_path</code> explicitly inside them, or an attacker who can create objects in an earlier schema on the path hijacks execution.</li>
+    <li><strong>Audit:</strong> <code>pgaudit</code> extension / log_statement policies for “who read the payments table” — decide retention with your compliance needs, mindful of PII in logs (§3).</li>
+  </ul>
+
+  <h2 id="runbooks">6 · Incident runbooks (first three queries)</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Symptom</th><th>First checks</th><th>Likely fix</th></tr></thead>
+    <tbody>
+      <tr><td>Disk filling</td><td><code>pg_replication_slots</code> retained WAL; WAL archive backlog; biggest tables/indexes</td><td>Dead consumer slot (Lesson 9) is #1 suspect — drop/fix deliberately, never blindly</td></tr>
+      <tr><td>Everything suddenly slow, waits on Lock</td><td><code>pg_stat_activity</code> + <code>pg_blocking_pids(pid)</code> chain to the root blocker</td><td>Terminate/speed the root blocker; add <code>lock_timeout</code> so migrations fail fast instead of queueing behind themselves</td></tr>
+      <tr><td>Table growing, scans slowing for months</td><td><code>n_dead_tup</code>, <code>last_autovacuum</code>, oldest <code>xact_start</code></td><td>Pinned vacuum horizon (Lesson 7), then per-table autovacuum thresholds</td></tr>
+      <tr><td>Replica lag climbing</td><td><code>pg_stat_replication</code> replay lag; long-running queries *on the replica*; hot write burst on primary</td><td>Stale-tolerant reads only; check for replica-side long transactions delaying replay visibility</td></tr>
+      <tr><td>Connections exhausted</td><td><code>count(*)</code> by state in <code>pg_stat_activity</code>; pooler stats</td><td>Pooler mode/size (Lesson 9), <code>idle_in_transaction_session_timeout</code>, leak fix in app</td></tr>
+      <tr><td><code>nextval</code> overflow / duplicate key storms</td><td>Sequence <code>last_value</code>/<code>max_value</code>, cache setting</td><td>Promote <code>int</code>→<code>bigint</code> identities *before* the cliff (Lesson 1, at scale)</td></tr>
+    </tbody>
+  </table></div>
+  <pre><code><span class="c">-- Who is blocking whom? (root blocker = a row where pid is not itself blocked)</span>
+<span class="k">SELECT</span> a.pid, a.state, a.wait_event, a.query,
+       pg_blocking_pids(a.pid) <span class="k">AS</span> blocked_by
+<span class="k">FROM</span> pg_stat_activity a
+<span class="k">WHERE</span> cardinality(pg_blocking_pids(a.pid)) &gt; <span class="n">0</span>;</code></pre>
+
+  <h2 id="exercise">7 · Exercise + quiz + senior checklist</h2>
+  <p><strong>Exercise:</strong> Take a real (or seeded) database: (1) list top-10 queries by total time from <code>pg_stat_statements</code>; (2) find any blocking chain with the query above; (3) time a <code>pg_dump</code> *and* a restore to a scratch DB. Write down your measured RPO/RTO — if you can't, that's the finding.</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <p>A senior deliverable here is short: the top offender is usually one query shape (often a missing/incorrect index or a stale-stats plan, Lesson 8), blockers trace to a migration or idle transaction without <code>lock_timeout</code>/<code>idle_in_transaction_session_timeout</code>, and the restore timer exposes whether your backup story meets its RPO/RTO claims. Each maps to a runbook row in §6 — fix the guardrail, not just the instance.</p>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. Why must <code>PRIMARY KEY (created_at, id)</code> include the partition key once <code>events</code> is partitioned by <code>created_at</code>?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Postgres requires all indexes to start with <code>created_at</code></button>
+      <button type="button" class="quiz-opt" data-correct="true">Uniqueness on a partitioned table can only be enforced within a single partition, so unique keys/PKs must include the partition key</button>
+      <button type="button" class="quiz-opt" data-correct="false">It's only a BRIN-index optimisation</button>
+    </div>
+    <p class="quiz-feedback" data-explain="A unique index spanning partitions can't be checked without a global lock/coordinator, so Postgres requires the partition key in every unique index. Design business keys (e.g. tenant-scoped ids) with that constraint in mind."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. “We take nightly pg_dump backups, so we're covered.” The senior response is…</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Agreed — dumps are backups</button>
+      <button type="button" class="quiz-opt" data-correct="true">That implies RPO ≤ 24h and an unmeasured (likely long) RTO; define RPO/RTO, consider base backup + WAL for PITR at scale, and *test-restore on a schedule* — an untested restore is a hope</button>
+      <button type="button" class="quiz-opt" data-correct="false">Switch the dump to hourly and stop there</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Backup fitness is measured in recovery points achieved and restore time proven by drills. Nightly dumps may be fine for a small internal tool — but only if the business accepts a day of data loss and the measured restore time."></p>
+  </div>
+
+  <div class="callout good"><strong>Senior checklist — you're done when you can answer all of these from your own system</strong>
+    <p>1) Which five query shapes consume total database time, and what's their plan/stats story? · 2) Where could vacuum be pinned, and which timeout guards it? · 3) What are your real RPO/RTO, last *tested* restore date? · 4) Which replication slots exist, how much WAL do they retain? · 5) Which tables would you partition first, and what query pattern prunes them? · 6) What can the app's DB role actually do — and what stops tenant A reading tenant B if app code errs?</p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="prod-ops" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="09-concurrency-replication-scale.html"><small>Previous</small>← Concurrency, replication &amp; scale</a>
+  <a class="next" href="../index.html"><small>Finish</small>Back to all lessons ↑</a>
+</nav>
+</main>
+
+<footer>Lesson 10 · Production operations · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="#exercise"><span class="bn-icon" aria-hidden="true">✓</span>Checklist</a>
+  <a href="09-concurrency-replication-scale.html"><span class="bn-icon" aria-hidden="true">←</span>Prev</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

@@ -1,7 +1,9 @@
 # PostgreSQL for Backend Engineers — GitHub Pages site
 
 A phone-first, no-build static site for learning the SQL a mid-level backend
-engineer uses daily, focused on PostgreSQL. No frameworks, no analytics —
+engineer uses daily — plus a senior deep-dive track (lessons 7–10: internals,
+planner statistics, replication/HA, production operations) — focused on
+PostgreSQL. No frameworks, no analytics —
 plain HTML/CSS/JS, so it loads fast on mobile and works from any static host.
 
 **Live site:** after enabling Pages (below), it will be at
@@ -17,6 +19,14 @@ plain HTML/CSS/JS, so it loads fast on mobile and works from any static host.
 | 4 | [Indexes & EXPLAIN](lessons/04-indexes-and-explain.html) — composite/partial/covering indexes, GIN, reading `EXPLAIN ANALYZE` |
 | 5 | [Performance patterns](lessons/05-performance-and-patterns.html) — keyset pagination, N+1 fixes, JSONB querying, full-text search, `pg_stat_*` admin queries |
 | 6 | [Backend playbook](lessons/06-backend-playbook.html) — RBAC schema, soft deletes, idempotency keys, safe migrations, interview drills, one-page cheat sheet |
+| 7 | [Internals: MVCC, VACUUM & bloat](lessons/07-internals-mvcc-vacuum.html) — **senior** · tuple versions, HOT updates, visibility map, autovacuum/freeze, WAL & checkpoints |
+| 8 | [Planner, statistics & advanced indexes](lessons/08-planner-statistics-indexes.html) — **senior** · misestimate triage, extended statistics, join algorithms, parallel query, BRIN/GiST/Bloom |
+| 9 | [Concurrency, replication & scale](lessons/09-concurrency-replication-scale.html) — **senior** · write skew/SSI, advisory locks, `SKIP LOCKED` queues, outbox, streaming vs logical replication, PgBouncer |
+| 10 | [Production operations](lessons/10-production-operations.html) — **senior** · partitioning, tuning arithmetic, `pg_stat_statements`/wait events, PITR & tested restores, RLS, incident runbooks |
+
+**Senior-track research:** [docs/senior-roadmap.md](docs/senior-roadmap.md) — the gap analysis
+(competency matrix, deliberately-deprioritised topics, 4-week lab plan, interview
+signals) behind lessons 7–10.
 
 Features: lesson search on the home page, per-lesson quizzes with explanations,
 copy buttons on every code block, exercises with reveal-answers, and progress
@@ -45,7 +55,8 @@ python3 -m http.server 8000
 
 ```
 index.html                  home, curriculum, search, progress
-lessons/*.html              the six lessons
+lessons/*.html              the ten lessons (1–6 core, 7–10 senior deep-dive)
+docs/senior-roadmap.md      senior-topic research / gap analysis
 assets/css/home.css         home-page styles (mobile-first)
 assets/css/style.css        lesson-page styles (light + dark)
 assets/js/main.js           copy buttons, quizzes, progress, search

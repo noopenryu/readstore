@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Senior PostgreSQL deep dive: write skew and SERIALIZABLE/SSI, advisory locks, SKIP LOCKED job queues, transactional outbox, streaming vs logical replication, PgBouncer, and connection pooling.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 9 · Concurrency, replication &amp; scale — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100'%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 9 of 10 · Senior track</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="#exercise" class="hide-sm">Exercise</a><a href="10-production-operations.html" class="hide-sm">Next</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Senior deep dive · Lesson 9 · Concurrency, replication &amp; scale</p>
+<article>
+  <h1>Concurrency, replication &amp; scale</h1>
+  <p class="lead">Seniors don't just set an isolation level — they reproduce the anomaly it's meant to prevent, choose between locks/queues/outbox deliberately, and reason about what replication does to durability, staleness, and disk.</p>
+  <div class="meta-row"><span class="tag">~45 min</span><span class="tag">Senior track 3 of 4</span><span class="tag">Prereq: Lessons 3, 7</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#skew">Write skew &amp; SERIALIZABLE (SSI)</a></li>
+      <li><a href="#locks">Advisory locks</a></li>
+      <li><a href="#queue">Job queues: FOR UPDATE SKIP LOCKED</a></li>
+      <li><a href="#outbox">Transactional outbox</a></li>
+      <li><a href="#replication">Streaming vs logical replication</a></li>
+      <li><a href="#sync">Sync vs async commit; read-your-writes</a></li>
+      <li><a href="#pooling">PgBouncer &amp; connection pooling modes</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="skew">1 · Write skew &amp; SERIALIZABLE (SSI)</h2>
+  <p>Lesson 3 named isolation levels. Here's the anomaly that separates them. Rule: <em>at least one doctor on call per day</em>.</p>
+  <pre><code><span class="c">-- Both transactions read "2 doctors on call" (Repeatable Read snapshot),</span>
+<span class="c">-- both delete *different* rows, both see their constraint check pass:</span>
+<span class="c">-- T1: DELETE ... WHERE doctor='Ada'   (saw Ben still on call)</span>
+<span class="c">-- T2: DELETE ... WHERE doctor='Ben'   (saw Ada still on call)</span>
+<span class="c">-- Result: 0 doctors on call. No row was ever locked by both. Classic write skew.</span></code></pre>
+  <p>Row locks and unique constraints can't express this invariant (“count of a *set* ≥ 1”). Options, in order of preference depending on contention:</p>
+  <ul>
+    <li><strong><code>SERIALIZABLE</code></strong> — SSI (Serializable Snapshot Isolation) tracks predicate reads; when a dangerous rw-antidependency cycle forms, one transaction aborts with SQLSTATE <code>40001</code>. Correctness without authorising everything — but your app <em>must</em> retry serialisation failures.</li>
+    <li><strong>A materialised lock row</strong> — one row per invariant, <code>SELECT … FOR UPDATE</code> it first; serialises only contenders for that invariant.</li>
+    <li><strong>Constraint/trigger</strong> — enforce in the DB so no code path can forget.</li>
+  </ul>
+  <div class="callout warn"><strong>SERIALIZABLE ≠ free</strong><p>Under contention you'll see retries and occasional aborts by design. If your framework treats every error as fatal-to-the-user, SERIALIZABLE topics will flake in prod. Budget for bounded jittered retries.</p></div>
+
+  <h2 id="locks">2 · Advisory locks</h2>
+  <p>Application-level named locks, decoupled from rows: <code>pg_advisory_xact_lock(key)</code> (released at transaction end — preferred) or session-level <code>pg_advisory_lock(key)</code>, with <code>pg_try_advisory_xact_lock</code> as the non-blocking probe. Classic uses: “only one worker runs the nightly reconciliation”, “only one request rebuilds this cache key”. Keys are <code>bigint</code> or a pair of <code>int</code>s — namespace them per feature so unrelated subsystems don't collide.</p>
+
+  <h2 id="queue">3 · Job queues: FOR UPDATE SKIP LOCKED</h2>
+  <p>Postgres quietly replaces Redis/RabbitMQ story-time for many workloads: a table is the queue, workers claim with <code>SKIP LOCKED</code> so N workers never contend on the same head row.</p>
+  <pre><code><span class="c">-- Claim up to 10 jobs atomically; locked rows are skipped, not waited on</span>
+<span class="k">WITH</span> claimed <span class="k">AS</span> (
+  <span class="k">SELECT</span> id <span class="k">FROM</span> jobs
+  <span class="k">WHERE</span> status = <span class="s">'pending'</span> <span class="k">AND</span> run_at &lt;= now()
+  <span class="k">ORDER BY</span> run_at, id
+  <span class="k">FOR UPDATE SKIP LOCKED</span>
+  <span class="k">LIMIT</span> <span class="n">10</span>
+)
+<span class="k">UPDATE</span> jobs j <span class="k">SET</span> status = <span class="s">'running'</span>, claimed_at = now()
+<span class="k">FROM</span> claimed c <span class="k">WHERE</span> j.id = c.id
+<span class="k">RETURNING</span> j.*;</code></pre>
+  <ul>
+    <li>Commit the claim promptly (short transactions!), do the work, mark <code>done</code>/<code>failed</code> (+attempts, next <code>run_at</code> for retries).</li>
+    <li>A crashed worker leaves rows stuck in <code>running</code> — add a reaper: rows with <code>claimed_at</code> older than a visibility timeout go back to <code>pending</code>. Delivery is therefore <strong>at-least-once</strong>: make handlers idempotent (Lesson 6).</li>
+    <li>Index <code>(status, run_at)</code> partial on <code>pending</code> — the queue table itself becomes a hot UPDATE table (think fillfactor/HOT, Lesson 7).</li>
+  </ul>
+
+  <h2 id="outbox">4 · Transactional outbox</h2>
+  <p>“Update DB *and* publish event” is two operations with a crash between them. The outbox pattern makes it one: insert the business row <em>and</em> an <code>outbox</code> row in the same transaction; a relay process tails the outbox (by polling, <code>LISTEN/NOTIFY</code> as a hint, or logical decoding/CDC) and publishes, marking rows sent. Consumers dedupe by event id — again at-least-once semantics, now with an atomic producer. This is the correct senior answer to “how do we not lose events when the webhook call times out?”</p>
+
+  <h2 id="replication">5 · Streaming vs logical replication</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th></th><th>Streaming (physical)</th><th>Logical</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Replicates</strong></td><td>WAL stream at page level — whole cluster, byte-identical replica</td><td>Row changes (INSERT/UPDATE/DELETE) per table, via a publication</td></tr>
+      <tr><td><strong>Replica can serve reads?</strong></td><td>Yes (hot standby), all tables</td><td>Yes — including *selected* tables, possibly different major version / different partitioning</td></tr>
+      <tr><td><strong>DDL</strong></td><td>Replicated implicitly (it's WAL)</td><td><strong>Not</strong> replicated — schema changes are your job on both sides</td></tr>
+      <tr><td><strong>Typical uses</strong></td><td>HA failover, read scaling of the whole DB</td><td>CDC to warehouse/search (Debezium), zero-downtime major upgrade, selective read replicas</td></tr>
+      <tr><td><strong>Gotchas</strong></td><td>Same hardware/architecture family; replica is all-or-nothing</td><td>Needs a REPLICA IDENTITY (PK ideally); UPDATE/DELETE on tables without one become expensive/unsafe; conflict handling on bidirectional setups is on you</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout warn"><strong>Replication slots retain WAL — the disk-full classic</strong><p>Both flavours can hold a <em>slot</em>: WAL is kept on the primary until the consumer confirms replay. A dead consumer + live slot = WAL grows forever = primary disk fills = outage. Monitor <code>pg_stat_replication</code> / <code>pg_replication_slots</code> (<code>inactive_slot_wal_keep_size</code>, slot lags) and alert on retained WAL bytes — this is Lesson 10's runbook material, caused right here.</p></div>
+
+  <h2 id="sync">6 · Sync vs async commit; read-your-writes</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th><code>synchronous_commit</code></th><th>Durability</th><th>Cost</th></tr></thead>
+    <tbody>
+      <tr><td><code>on</code> (default)</td><td>Commit waits for WAL on at least the configured synchronous standbys (quorum via <code>ANY/FIRST n</code>)</td><td>Write latency couples to replica/network health</td></tr>
+      <tr><td><code>local</code></td><td>Only local WAL fsync</td><td>Already-committed data can vanish if the primary dies before shipping WAL</td></tr>
+      <tr><td><code>off</code></td><td>No fsync wait; periodic flush</td><td>Crash can lose *recent committed* transactions (up to ~seconds) — fine for telemetry, never for money</td></tr>
+    </tbody>
+  </table></div>
+  <p>Async streaming replication means replica reads are <strong>stale by replay lag</strong>. Route read-your-writes flows (just-created order, just-edited profile) to the primary, or pin the whole transaction to one node; route genuinely stale-tolerant reads (dashboards, reports) to replicas. “We read from the replica and the user’s edit disappeared” is a routing bug, not a Postgres bug.</p>
+  <p>Failover itself (promotion, fencing the old primary so it can't accept writes — split-brain) is orchestrated by tools (Patroni, cloud HA); the senior skill is knowing the failure modes it must prevent, and testing it.</p>
+
+  <h2 id="pooling">7 · PgBouncer &amp; connection pooling modes</h2>
+  <p>Lesson 7: a connection is a process. PgBouncer sits in front and multiplexes many client connections onto few server connections:</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Mode</th><th>Server connection held</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Session</strong></td><td>For the whole client session</td><td>Safest with session state (temp tables, advisory *session* locks, prepared statements); least multiplexing win</td></tr>
+      <tr><td><strong>Transaction</strong> (default recommendation)</td><td>Only during a transaction</td><td>Breaks session-scoped state assumptions: session advisory locks, <code>SET</code> outside txn, some prepared-statement flows (modern PgBouncer/client drivers mitigate; test)</td></tr>
+      <tr><td><strong>Statement</strong></td><td>Per statement</td><td>No multi-statement transactions — rarely viable for app code</td></tr>
+    </tbody>
+  </table></div>
+  <p>Sizing comes from the other direction than intuition: total server connections ≈ cores × ~2–3 across primaries sustains throughput; beyond that, more connections add context-switching, not speed. Add server-side safety rails regardless of pooler: <code>statement_timeout</code>, <code>idle_in_transaction_session_timeout</code> (also protects vacuum horizons, Lesson 7).</p>
+
+  <h2 id="exercise">8 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> In two psql sessions, reproduce write-skew on a <code>doctors(day, name)</code> table under Repeatable Read (both delete different doctors, both commit, invariant broken). Re-run under SERIALIZABLE and observe one transaction abort with 40001. Then sketch the retry loop your app needs.</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <p>Under Repeatable Read both checks pass against their snapshots and both DELETEs commit — the invariant “≥1 on call” is violated with zero lock conflicts. Under SERIALIZABLE, SSI detects the rw-antidependency cycle and aborts one side (SQLSTATE 40001). The app retries the aborted transaction (re-read, re-check, re-delete) — typically succeeding on the second attempt when it now sees only one doctor left and refuses.</p>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. A replica's consumer died an hour ago; the primary's disk is now 98% full. Most likely mechanism?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Autovacuum fell behind</button>
+      <button type="button" class="quiz-opt" data-correct="true">A replication slot is retaining WAL on the primary because the dead consumer never confirms replay — check <code>pg_replication_slots</code> retained size</button>
+      <button type="button" class="quiz-opt" data-correct="false">TOAST bloat on a text column</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Slots pin WAL until consumed. A dead subscriber with a live slot grows WAL unboundedly on the primary. Monitor retained WAL per slot and alert/drop stale slots deliberately."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. “At least one doctor on call” is violated by two concurrent transactions deleting *different* rows, with no lock conflict. The principled options are…</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true">SERIALIZABLE + retry on 40001, a materialised lock row taken <code>FOR UPDATE</code>, or a DB constraint/trigger encoding the invariant</button>
+      <button type="button" class="quiz-opt" data-correct="false">A unique index on <code>doctors(day)</code></button>
+      <button type="button" class="quiz-opt" data-correct="false">Raising the pool size so both transactions finish faster</button>
+    </div>
+    <p class="quiz-feedback" data-explain="Write skew is a predicate/invariant violation invisible to row locks. SSI detects the dangerous cycle; a lock row serialises contenders; a constraint enforces it for all code paths. Speed doesn't fix correctness."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="scale-ha" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="08-planner-statistics-indexes.html"><small>Previous</small>← Planner, statistics &amp; advanced indexes</a>
+  <a class="next" href="10-production-operations.html"><small>Next lesson</small>Production operations →</a>
+</nav>
+</main>
+
+<footer>Lesson 9 · Concurrency, replication &amp; scale · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="10-production-operations.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="08-planner-statistics-indexes.html"><span class="bn-icon" aria-hidden="true">←</span>Prev</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

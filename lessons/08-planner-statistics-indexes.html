@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Senior PostgreSQL deep dive: how the planner uses statistics, diagnosing misestimates, extended statistics, join algorithms, parallel query, and advanced index types (BRIN, GiST, Bloom).">
+<meta name="theme-color" content="#336791">
+<title>Lesson 8 · Planner, statistics &amp; advanced indexes — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%232f5d82'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 8 of 10 · Senior track</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="#exercise" class="hide-sm">Exercise</a><a href="09-concurrency-replication-scale.html" class="hide-sm">Next</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Senior deep dive · Lesson 8 · Planner, statistics &amp; advanced indexes</p>
+<article>
+  <h1>Planner, statistics &amp; advanced indexes</h1>
+  <p class="lead">The planner is a cost-based guesser fed by sampled statistics. Seniors debug its *estimates*, choose join algorithms deliberately, and pick index types beyond B-tree — instead of adding indexes at random until the pain moves.</p>
+  <div class="meta-row"><span class="tag">~40 min</span><span class="tag">Senior track 2 of 4</span><span class="tag">Prereq: Lesson 4</span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#pipeline">Parse → rewrite → plan → execute</a></li>
+      <li><a href="#stats">What ANALYZE collects (and misses)</a></li>
+      <li><a href="#misestimate">Misestimate triage workflow</a></li>
+      <li><a href="#joins">Join algorithms &amp; parallel query</a></li>
+      <li><a href="#indextypes">Beyond B-tree: BRIN, GiST, Bloom, pattern ops</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="pipeline">1 · Parse → rewrite → plan → execute</h2>
+  <p>Every query is parsed, rewritten (views/rules), then the planner enumerates candidate plans — scan types, join orders, join algorithms — costs each against statistics and <code>pg_class</code> sizes, and picks the cheapest. It is <em>not</em> trying alternatives at runtime; a wrong statistic produces a confidently wrong plan. Prepared statements add a wrinkle: Postgres may cache a <strong>generic plan</strong> costed without knowing parameter values, which can be terrible for skewed parameters (check <code>plan_cache_mode</code> when a “usually fine” query intermittently crawls).</p>
+
+  <h2 id="stats">2 · What ANALYZE collects (and misses)</h2>
+  <pre><code><span class="c">-- The planner's knowledge about one column:</span>
+<span class="k">SELECT</span> attname, n_distinct, most_common_vals, most_common_freqs, correlation
+<span class="k">FROM</span> pg_stats <span class="k">WHERE</span> tablename = <span class="s">'orders'</span> <span class="k">AND</span> attname = <span class="s">'status'</span>;</code></pre>
+  <ul>
+    <li><strong>MCV list</strong> (most common values + frequencies) — answers “how many <code>status='paid'</code>?”</li>
+    <li><strong>Histograms</strong> for range distribution of ordered types; <code>n_distinct</code> (may be negative = fraction of rows) for GROUP BY/join sizing; <code>correlation</code> (physical vs logical order, −1..1) for index-vs-seq-scan and range estimates.</li>
+    <li>ANALYZE samples ~300 × <code>default_statistics_target</code> rows (default target 100 → ~30k). Rare values and multi-column correlations are exactly what sampling misses.</li>
+    <li>The planner treats columns as <strong>independent</strong> by default. If 99% of <code>country='US'</code> rows have <code>currency='USD'</code>, a query filtering both is estimated as if independent — wildly wrong. That's what extended statistics fix (§3).</li>
+  </ul>
+
+  <h2 id="misestimate">3 · Misestimate triage workflow</h2>
+  <p>Signature: <code>EXPLAIN ANALYZE</code> shows <code>rows=87</code> estimated vs <code>rows=412000</code> actual on a node, and the chosen plan (often Nested Loop + Index) thrashes. Work it in this order:</p>
+  <ol>
+    <li><strong>Stale stats?</strong> Bulk load / mass migration since last ANALYZE → <code>ANALYZE table</code> (or check <code>last_analyze</code> in <code>pg_stat_user_tables</code>). Cheapest fix in the book, forgotten constantly.</li>
+    <li><strong>Correlated columns?</strong> → extended statistics:
+      <pre><code><span class="k">CREATE STATISTICS</span> orders_status_country_stats (dependencies, mcv)
+<span class="k">ON</span> status, country <span class="k">FROM</span> orders;
+<span class="k">ANALYZE</span> orders;</code></pre></li>
+    <li><strong>Expression mismatch?</strong> Query filters <code>lower(email) = $1</code> but the index/stats are on <code>email</code> → expression index on <code>lower(email)</code> gives both a usable index <em>and</em> expression statistics.</li>
+    <li><strong>Rare/skewed distribution?</strong> → raise a column's <code>default_statistics_target</code> (per-column <code>ALTER TABLE … ALTER COLUMN … SET STATISTICS 1000</code>), re-analyze.</li>
+    <li>Only then reach for <code>enable_*</code> planner switches — useful to *test* a hypothesis (<code>SET enable_nestloop = off</code> in a session) but a smell as a permanent production setting.</li>
+  </ol>
+  <div class="callout note"><strong>Buffers tell the IO story</strong><p><code>EXPLAIN (ANALYZE, BUFFERS)</code> separates shared-buffer hits from real reads and shows planning time vs execution time. A plan can be “fast” in-cache and dreadful cold; buffers + rows-loops expose that, wall time alone doesn't.</p></div>
+
+  <h2 id="joins">4 · Join algorithms &amp; parallel query</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Algorithm</th><th>How it runs</th><th>Planner picks it when</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Nested Loop</strong></td><td>For each outer row, probe inner (index lookup ideally). Cost ∝ outer rows × probe cost.</td><td>Outer side is small/selective and inner has an index — e.g. “fetch these 20 orders' items”.</td></tr>
+      <tr><td><strong>Hash Join</strong></td><td>Build a hash table on the smaller side, stream the other through it.</td><td>Large joins, no useful index/order, equality condition. Memory-bounded by <code>work_mem</code> (batches if it spills).</td></tr>
+      <tr><td><strong>Merge Join</strong></td><td>Both sides sorted (or sort them), walk together.</td><td>Inputs already ordered by an index, or output must be sorted anyway.</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Parallel query:</strong> big scans/aggregates can fan out to workers (<code>max_parallel_workers_per_gather</code>, leader participates too). You'll see <code>Parallel Seq Scan</code> / <code>Parallel Hash Join</code> and, with <code>EXPLAIN ANALYZE</code>, per-worker rows/time. Parallelism helps CPU-bound big queries; it does nothing for a single indexed lookup, and under heavy concurrency uncapped worker spawning can make saturation *worse* — one reason managed Postgres caps it.</p>
+
+  <h2 id="indextypes">5 · Beyond B-tree: BRIN, GiST, Bloom, pattern ops</h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Type</th><th>Best for</th><th>Gotcha</th></tr></thead>
+    <tbody>
+      <tr><td><strong>BRIN</strong></td><td>Physically-correlated columns (append-mostly <code>created_at</code>, ingest time): stores one min/max range per block range — nearly free at any table size.</td><td>Useless if rows are physically shuffled; low selectivity (returns whole block ranges).</td></tr>
+      <tr><td><strong>GiST</strong></td><td>Range types, geometry/PostGIS, exclusion constraints, nearest-neighbour (<code>&lt;-&gt;</code>).</td><td>Heavier writes than B-tree; match operator classes to operators.</td></tr>
+      <tr><td><strong>Bloom</strong></td><td>Equality on *many* columns where a composite B-tree would need column-order luck (ad-hoc filter combinations).</td><td>False positives by design; signature must be sized to the table.</td></tr>
+      <tr><td><strong><code>text_pattern_ops</code> / <code>varchar_pattern_ops</code></strong></td><td><code>LIKE 'prefix%'</code> under a non-C collation, where a plain B-tree can't use the pattern.</td><td>Only helps prefix patterns, not <code>'%substring%'</code> (that's <code>pg_trgm</code> GIN, Lesson 4).</td></tr>
+      <tr><td><strong>B-tree (PG13+ dedup)</strong></td><td>Duplicate-heavy keys compress: many equal keys stored once + posting list.</td><td>Dedup stops helping when key columns are updated (non-HOT churn, Lesson 7).</td></tr>
+    </tbody>
+  </table></div>
+  <pre><code><span class="c">-- Append-only events on a 500M-row table: BRIN on ingest time is ~free</span>
+<span class="k">CREATE INDEX</span> events_created_brin <span class="k">ON</span> events <span class="k">USING</span> brin (created_at);
+
+<span class="c">-- Prefix search on a case-insensitive-locale column:</span>
+<span class="k">CREATE INDEX</span> users_email_prefix_idx
+<span class="k">ON</span> users (email text_pattern_ops);
+<span class="c">-- WHERE email LIKE 'ada%'  now uses the index even with a UTF-8 collation</span></code></pre>
+  <p>Remember the Lesson 7 link: an <strong>Index Only Scan</strong> only skips the heap when the visibility map says those pages are all-visible — no recent updates/deletes there. A write-churned hot table silently demotes “covering index” queries back to heap fetches; the plan may not even change, the <code>Heap Fetches</code> count in <code>EXPLAIN ANALYZE</code> does.</p>
+
+  <h2 id="exercise">6 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> Seed <code>orders</code> so <code>country</code> and <code>currency</code> are almost perfectly correlated (US→USD, DE→EUR). Run <code>EXPLAIN (ANALYZE, BUFFERS)</code> for a query filtering both with a join, note the estimate-vs-actual gap, add <code>CREATE STATISTICS … (dependencies, mcv)</code>, <code>ANALYZE</code>, and compare.</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <p>Before: the planner multiplies independent selectivities and underestimates the combined filter by roughly the correlation factor, often picking Nested Loop where Hash Join belongs. After extended statistics + ANALYZE, the MCV/dependency data describes the actual joint distribution, the estimate lands near actual rows, and the plan flips to the cheaper join. The fix was *information*, not hardware or another index.</p>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. A plan estimates 87 rows, actually returns 412,000, and picks a Nested Loop that thrashes. First senior move?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Add three more indexes to the inner table</button>
+      <button type="button" class="quiz-opt" data-correct="true">Treat it as a statistics problem: check staleness (<code>ANALYZE</code>), column correlation (extended statistics), and expression/index alignment before touching indexes</button>
+      <button type="button" class="quiz-opt" data-correct="false">Permanently set <code>enable_nestloop = off</code> for the app user</button>
+    </div>
+    <p class="quiz-feedback" data-explain="A 4-order-of-magnitude estimate miss means the planner chose the wrong shape with wrong numbers. Fix the information (stats/correlations/expressions) first; planner switches are for testing hypotheses in a session."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. A 500M-row append-only <code>events</code> table needs “last hour's events” fast. Best index strategy?</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="true">BRIN on <code>created_at</code> (rows are physically time-ordered; tiny, fast to maintain) — possibly plus a small partial B-tree for hot lookups</button>
+      <button type="button" class="quiz-opt" data-correct="false">A full B-tree on <code>(created_at, event_type, user_id, payload_hash)</code> “just in case”</button>
+      <button type="button" class="quiz-opt" data-correct="false">A Bloom index</button>
+    </div>
+    <p class="quiz-feedback" data-explain="BRIN exploits physical correlation: one range per block-range, near-zero cost at huge scale, perfect for time-window pruning on append-only data. B-trees here cost real write/memory budget for selectivity BRIN already gives you."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="planner" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="07-internals-mvcc-vacuum.html"><small>Previous</small>← Internals: MVCC, vacuum &amp; bloat</a>
+  <a class="next" href="09-concurrency-replication-scale.html"><small>Next lesson</small>Concurrency, replication &amp; scale →</a>
+</nav>
+</main>
+
+<footer>Lesson 8 · Planner, statistics &amp; advanced indexes · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="09-concurrency-replication-scale.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="07-internals-mvcc-vacuum.html"><span class="bn-icon" aria-hidden="true">←</span>Prev</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>

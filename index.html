@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="description" content="PostgreSQL for backend engineers — modeling, queries, writes, transactions, indexes and performance. Six lessons built on one running schema.">
+<meta name="description" content="PostgreSQL for backend engineers — modeling, queries, writes, transactions, indexes and performance, plus a senior deep-dive track on MVCC internals, planner statistics, replication and production operations. Ten lessons built on one running schema.">
 <meta name="theme-color" content="#2f5d82">
 <title>PostgreSQL for Backend Engineers — Learn SQL that matters at work</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%232f5d82'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
@@ -18,8 +18,8 @@
   <section class="hero">
     <div class="hero-text">
       <h1>PostgreSQL, the way backends actually use it.</h1>
-      <p class="lede">Six lessons on one running schema — <code>users</code>, <code>products</code>, <code>orders</code> — covering the modeling, queries, writes, indexes and patterns a backend engineer reaches for every week, plus the traps that cause incidents.</p>
-      <p class="assumes">Assumes you can already write a basic <code>SELECT</code> and <code>JOIN</code>. PostgreSQL 14+ throughout.</p>
+      <p class="lede">Ten lessons on one running schema — <code>users</code>, <code>products</code>, <code>orders</code> — covering the modeling, queries, writes, indexes and patterns a backend engineer reaches for every week, plus a <strong>senior deep-dive track</strong> (lessons 7–10) on what happens inside PostgreSQL: MVCC &amp; vacuum, planner statistics, replication/HA, and production operations.</p>
+      <p class="assumes">Assumes you can already write a basic <code>SELECT</code> and <code>JOIN</code>. PostgreSQL 14+ throughout. Senior track rationale: <a href="docs/senior-roadmap.md" style="color:#fff;text-decoration:underline">senior roadmap (research)</a>.</p>
     </div>
     <figure class="hero-schema">
       <pre><code><span class="k">CREATE TABLE</span> orders (
@@ -39,8 +39,8 @@
 
   <section class="progress" aria-label="Your progress">
     <div class="progress-head">
-      <strong data-progress-text>0 of 6 lessons complete (0%)</strong>
-      <span class="muted" data-progress-total="6">saved on this device</span>
+      <strong data-progress-text>0 of 10 lessons complete (0%)</strong>
+      <span class="muted" data-progress-total="10">saved on this device</span>
     </div>
     <div class="progress-track" role="progressbar" aria-label="Lessons completed"><div class="progress-fill" data-progress-fill></div></div>
   </section>
@@ -115,6 +115,55 @@
           <h3>The backend playbook &amp; cheat sheet</h3>
           <p>RBAC tables, soft deletes, idempotency keys, safe migrations, audit columns — plus a one-page cheat sheet and the SQL tasks interviews actually ask.</p>
           <span class="meta"><span>~30 min</span><span>RBAC</span><span>Migrations</span><span>Interview prep</span></span>
+        </span>
+        <span class="done-badge">Done ✓</span>
+      </a>
+    </li>
+  </ol>
+
+  <h2 class="section-title" id="senior">Senior deep-dive track</h2>
+  <p style="color:var(--muted);margin:0 0 16px">Lessons 7–10 go under the hood — the topics senior engineers are expected to reason about in design reviews and incidents. Why these four: <a href="docs/senior-roadmap.md">docs/senior-roadmap.md</a> (gap analysis, competency matrix, lab plan).</p>
+  <ol class="lessons" id="senior-grid">
+    <li>
+      <a class="lesson" data-lesson-card="internals" data-search="senior deep dive internals mvcc vacuum autovacuum bloat hot updates visibility map freeze wraparound wal checkpoint dead tuples fillfactor toast storage pages" href="lessons/07-internals-mvcc-vacuum.html">
+        <span class="num" aria-hidden="true">7</span>
+        <span class="lesson-body">
+          <h3>Inside PostgreSQL: MVCC, vacuum &amp; bloat</h3>
+          <p>Tuple versions, HOT updates, the visibility map, what VACUUM really does, freeze/wraparound, and the long-transaction trap behind “mystery” bloat.</p>
+          <span class="meta"><span>~40 min</span><span>MVCC</span><span>Autovacuum</span><span>WAL</span></span>
+        </span>
+        <span class="done-badge">Done ✓</span>
+      </a>
+    </li>
+    <li>
+      <a class="lesson" data-lesson-card="planner" data-search="senior planner statistics analyze misestimate extended statistics correlation mcv histogram join algorithms hash merge nested loop parallel query brin gist bloom pattern ops index only heap fetches" href="lessons/08-planner-statistics-indexes.html">
+        <span class="num" aria-hidden="true">8</span>
+        <span class="lesson-body">
+          <h3>Planner, statistics &amp; advanced indexes</h3>
+          <p>Debug a plan's <em>estimates</em>, not just its shape: MCVs, histograms, correlated columns, join-algorithm choice, parallel query, BRIN/GiST/Bloom.</p>
+          <span class="meta"><span>~40 min</span><span>Planner</span><span>Extended stats</span><span>BRIN</span></span>
+        </span>
+        <span class="done-badge">Done ✓</span>
+      </a>
+    </li>
+    <li>
+      <a class="lesson" data-lesson-card="scale-ha" data-search="senior concurrency write skew serializable ssi advisory locks skip locked job queue outbox streaming replication logical replication synchronous commit replication slot wal pgbouncer connection pooling read replica failover" href="lessons/09-concurrency-replication-scale.html">
+        <span class="num" aria-hidden="true">9</span>
+        <span class="lesson-body">
+          <h3>Concurrency, replication &amp; scale</h3>
+          <p>Write skew + SSI retries, <code>SKIP LOCKED</code> queues, the outbox pattern, streaming vs logical replication, slot/WAL-retention, PgBouncer modes.</p>
+          <span class="meta"><span>~45 min</span><span>SSI</span><span>Replication</span><span>Queues</span></span>
+        </span>
+        <span class="done-badge">Done ✓</span>
+      </a>
+    </li>
+    <li>
+      <a class="lesson" data-lesson-card="prod-ops" data-search="senior production operations partitioning range list hash pruning retention detach tuning shared_buffers work_mem pg_stat_statements wait events backup pitr pg_dump upgrade row level security rls runbook incident disk full blocking lock" href="lessons/10-production-operations.html">
+        <span class="num" aria-hidden="true">10</span>
+        <span class="lesson-body">
+          <h3>Production operations: partitioning, tuning, backup &amp; incidents</h3>
+          <p>Declarative partitioning, tuning arithmetic (not voodoo), observability queries, PITR &amp; tested restores, RLS, and first-three-queries incident runbooks.</p>
+          <span class="meta"><span>~45 min</span><span>Partitioning</span><span>PITR</span><span>Runbooks</span></span>
         </span>
         <span class="done-badge">Done ✓</span>
       </a>

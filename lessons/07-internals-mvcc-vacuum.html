@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="Senior PostgreSQL deep dive: storage pages, MVCC tuple visibility, HOT updates, VACUUM/autovacuum, bloat, freezing, WAL and checkpoints.">
+<meta name="theme-color" content="#336791">
+<title>Lesson 7 · Internals: MVCC, VACUUM &amp; bloat — PostgreSQL for Backend Engineers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%232f5d82'/%3E%3Ctext x='50' y='66' font-size='42' font-family='Arial' font-weight='900' fill='white' text-anchor='middle'%3EPG%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner">
+  <a class="logo" href="../index.html"><span class="logo-badge">PG</span><span>SQL for Backend<small>Lesson 7 of 10 · Senior track</small></span></a>
+  <nav aria-label="Main"><a href="../index.html">Home</a><a href="#exercise" class="hide-sm">Exercise</a><a href="08-planner-statistics-indexes.html" class="hide-sm">Next</a></nav>
+</div></header>
+
+<main class="wrap">
+<p class="breadcrumb"><a href="../index.html">Home</a> / Senior deep dive · Lesson 7 · Internals: MVCC, VACUUM &amp; bloat</p>
+<article>
+  <h1>Inside PostgreSQL: MVCC, vacuum &amp; bloat</h1>
+  <p class="lead">Mid-level engineers use transactions as an API. Seniors know why an UPDATE creates a new row version, why a single forgotten idle transaction can bloat a whole database, and what VACUUM actually does (and doesn't).</p>
+  <div class="meta-row"><span class="tag">~40 min</span><span class="tag">Senior track 1 of 4</span><span class="tag">Roadmap: <a href="../docs/senior-roadmap.md">senior-roadmap.md</a></span></div>
+
+  <details class="toc" open>
+    <summary>On this page</summary>
+    <ol>
+      <li><a href="#architecture">Process &amp; memory architecture</a></li>
+      <li><a href="#storage">Pages, tuples &amp; TOAST</a></li>
+      <li><a href="#mvcc">MVCC: versions &amp; visibility</a></li>
+      <li><a href="#hot">HOT updates &amp; fillfactor</a></li>
+      <li><a href="#vacuum">VACUUM, autovacuum &amp; freeze</a></li>
+      <li><a href="#bloat">Diagnosing &amp; fixing bloat</a></li>
+      <li><a href="#wal">WAL &amp; checkpoints</a></li>
+      <li><a href="#exercise">Exercise + quiz</a></li>
+    </ol>
+  </details>
+
+  <h2 id="architecture">1 · Process &amp; memory architecture</h2>
+  <p>PostgreSQL is <strong>multi-process</strong>: one postmaster, then a dedicated backend process per client connection, plus background workers (checkpointer, WAL writer, autovacuum launchers/workers, background writer). Shared memory (<code>shared_buffers</code>) is the shared page cache every backend uses; per-backend memory (<code>work_mem</code> per sort/hash, etc.) is private.</p>
+  <div class="callout warn"><strong>Why this matters at 3am</strong><p>Every connection = a process + memory + a potential lock holder. 500 idle app connections is not “free”; it's why connection poolers (PgBouncer, Lesson 9) exist, and why a pool of 20 server connections usually beats 500 direct ones.</p></div>
+
+  <h2 id="storage">2 · Pages, tuples &amp; TOAST</h2>
+  <ul>
+    <li><strong>8&nbsp;kB pages</strong> are the unit of storage and IO. A heap page holds tuples plus a line-pointer array; indexes point at tuples by <code>(page, item)</code> — the tuple's <code>ctid</code>.</li>
+    <li>Each tuple header carries <code>xmin</code> (creating transaction), <code>xmax</code> (deleting/locking transaction, 0 if none) — the raw material of MVCC visibility.</li>
+    <li><strong>TOAST</strong>: if a row is too wide for a page, large values are compressed and spilled to a TOAST side table, leaving a pointer in the main tuple. That's why a <code>text</code> column with huge values can make scans of *other* columns slow — you still pay header/pointer work, plus TOAST churn on UPDATE.</li>
+    <li><code>fillfactor</code> (default 100) reserves free space per page for future HOT updates — a deliberate space-for-update-speed trade on update-heavy tables.</li>
+  </ul>
+
+  <h2 id="mvcc">3 · MVCC: versions &amp; visibility</h2>
+  <p>PostgreSQL never overwrites a row in place on UPDATE. It writes a <strong>new tuple version</strong> and marks the old one deleted (<code>xmax</code>). Each transaction reads from a <strong>snapshot</strong> (under Read Committed, a fresh snapshot per statement; under Repeatable Read, one per transaction), seeing only rows whose <code>xmin</code> committed before the snapshot and whose <code>xmax</code> is unset or not-yet-committed.</p>
+  <ul>
+    <li>Readers never block writers, and writers never block readers — the core MVCC bargain.</li>
+    <li>The price: <strong>dead tuple versions accumulate</strong> until nobody's snapshot can still see them. Cleanup is VACUUM's job (§5).</li>
+    <li>“Rows updated” ≠ “rows in table”: a hot <code>sessions</code> table can be mostly dead versions between vacuums while <code>count(*)</code> stays small.</li>
+  </ul>
+
+  <h2 id="hot">4 · HOT updates &amp; fillfactor</h2>
+  <p>A <strong>HOT (Heap-Only Tuple)</strong> update keeps the new version on the <em>same page</em> and updates no index at all — possible only when (a) no indexed column changes, and (b) there's free space on that page. It avoids index churn and is dramatically cheaper for tables like <code>sessions (token, last_seen_at)</code>:</p>
+  <pre><code><span class="c">-- HOT-friendly: last_seen_at is not indexed, page has room</span>
+<span class="k">CREATE TABLE</span> sessions (id uuid <span class="k">PRIMARY KEY</span>, token text <span class="k">NOT NULL</span>, last_seen_at timestamptz <span class="k">NOT NULL</span>)
+<span class="k">WITH</span> (fillfactor = <span class="n">70</span>);  <span class="c">-- reserve 30% per page for future versions</span>
+
+<span class="k">UPDATE</span> sessions <span class="k">SET</span> last_seen_at = now() <span class="k">WHERE</span> id = $1;  <span class="c">-- usually HOT</span></code></pre>
+  <p>Updating an indexed column (say, <code>email</code> with a unique index) forces a non-HOT update: new index entries, more bloat, more vacuum work. Schema decisions (“should this frequently-updated column be indexed?”) are therefore also vacuum decisions.</p>
+
+  <h2 id="vacuum">5 · VACUUM, autovacuum &amp; freeze</h2>
+  <p>VACUUM scans the heap, marks tuple versions dead <em>once no snapshot can see them</em>, returns their space to the page's free-space map for reuse, updates the <strong>visibility map</strong> (which is what lets Index Only Scans skip the heap — Lesson 4's promise, this is the mechanism), and periodically <strong>freezes</strong> old tuples: replacing an aging 32-bit transaction ID (<code>xmin</code>) with a special “always visible” marker so it never wraps.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Claim</th><th>Reality</th></tr></thead>
+    <tbody>
+      <tr><td>“VACUUM shrinks the table file”</td><td>Normally no — freed space is reused <em>inside</em> the file. Only truncation of fully-empty tail pages returns space to disk.</td></tr>
+      <tr><td>“VACUUM FULL fixes bloat”</td><td>It rewrites the table into a new file — and takes an ACCESS EXCLUSIVE lock doing it. Production answer is usually <code>pg_repack</code> or a new-table swap, not VACUUM FULL on a hot table.</td></tr>
+      <tr><td>“Autovacuum will handle it”</td><td>It triggers on dead-tuple thresholds (default ~50 + 20% of the table) and ANALYZE on inserts (13+). A fast-churning small table or a huge table with skewed churn can outrun/fall behind defaults — hence per-table <code>autovacuum_vacuum_scale_factor</code> overrides.</td></tr>
+      <tr><td>“Transaction IDs are infinite”</td><td>They're 32-bit. VACUUM freezing keeps the horizon ahead of wraparound; if freezing can't advance, the system eventually forces a vacuum “to prevent wraparound” — an incident symptom, not a plan.</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout warn"><strong>The classic senior catch: the long-running transaction</strong><p>VACUUM can only remove versions older than the oldest open snapshot (<code>pg_stat_activity.xact_start</code> / <code>backend_xmin</code>). One forgotten <code>BEGIN;</code> in a psql session or a stuck app transaction pins that horizon: dead tuples pile up, cleanup stalls, tables bloat, and indexes (which still point at dead versions) slow down — while every dashboard blames “the query”.</p></div>
+
+  <h2 id="bloat">6 · Diagnosing &amp; fixing bloat</h2>
+  <pre><code><span class="c">-- Where is dead-tuple debt accumulating, and is autovacuum keeping up?</span>
+<span class="k">SELECT</span> relname, n_live_tup, n_dead_tup,
+       last_autovacuum, last_analyze, autovacuum_count
+<span class="k">FROM</span> pg_stat_user_tables
+<span class="k">ORDER BY</span> n_dead_tup <span class="k">DESC</span> <span class="k">LIMIT</span> <span class="n">10</span>;
+
+<span class="c">-- Is something pinning the vacuum horizon?</span>
+<span class="k">SELECT</span> pid, state, now() - xact_start <span class="k">AS</span> xact_age, backend_xmin
+<span class="k">FROM</span> pg_stat_activity
+<span class="k">WHERE</span> xact_start <span class="k">IS NOT NULL</span> <span class="k">ORDER BY</span> xact_start;</code></pre>
+  <ol>
+    <li>Kill/define the blocker first (find the long transaction above) — tuning autovacuum while a snapshot pins the horizon does nothing.</li>
+    <li>Lower per-table autovacuum thresholds for churn-heavy tables; add <code>fillfactor</code> so new pages have HOT room.</li>
+    <li>For true file bloat that must return to disk: <code>pg_repack</code> (online-ish rebuild) or build-a-new-table-and-swap — never a casual <code>VACUUM FULL</code> under traffic.</li>
+  </ol>
+
+  <h2 id="wal">7 · WAL &amp; checkpoints</h2>
+  <p>Every change is written to the <strong>Write-Ahead Log</strong> before the data file may be touched (<em>WAL before data</em>). Commit = WAL record durable (fsync at <code>synchronous_commit</code> level — Lesson 9). A <strong>checkpoint</strong> flushes dirty pages to disk so crash recovery only replays WAL since the last checkpoint. Too-frequent checkpoints → IO spikes; too-rare → long recovery and WAL volume. Tuning <code>checkpoint_timeout</code> + <code>max_wal_size</code> is mostly about spreading that IO — Lesson 10 returns to it.</p>
+  <p>WAL is also the substrate of streaming replication and logical decoding — “how replication works” is really “how WAL replay works”.</p>
+
+  <h2 id="exercise">8 · Exercise &amp; quiz</h2>
+  <p><strong>Exercise:</strong> On a scratch database: create <code>demo(id int primary key, val text)</code>, insert 100k rows, then loop <code>UPDATE demo SET val = val || 'x' WHERE id &lt;= 5000</code> twenty times. Query <code>pg_stat_user_tables</code> for <code>n_dead_tup</code> before/after <code>VACUUM demo;</code>, then repeat holding an open <code>BEGIN;</code> in another session and observe what VACUUM cannot reclaim.</p>
+  <details class="answer"><summary>Show a good answer</summary><div class="answer-body">
+    <p>You should see <code>n_dead_tup</code> jump by ~100k (each loop iteration versions 5k rows), then fall after VACUUM releases them for reuse — while the table <em>file size</em> stays put. With the second session's transaction open, VACUUM still runs but cannot remove versions its snapshot might see, so <code>n_dead_tup</code> stays high until that transaction ends. That pinned horizon is the single most common “mystery bloat” root cause.</p>
+  </div></details>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q1. An UPDATE is HOT only when…</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">The table was just VACUUMed</button>
+      <button type="button" class="quiz-opt" data-correct="true">No indexed column changes <em>and</em> the new version fits on the same page — so no index entry is rewritten</button>
+      <button type="button" class="quiz-opt" data-correct="false">The transaction runs at SERIALIZABLE</button>
+    </div>
+    <p class="quiz-feedback" data-explain="HOT = Heap-Only Tuple: same page, indexed columns untouched, free space available (fillfactor helps). Change an indexed column and it becomes a regular update with full index churn."></p>
+  </div>
+
+  <div class="quiz" data-quiz>
+    <p class="quiz-q">Q2. A production table's dead tuples keep growing despite autovacuum running. The senior's first check is…</p>
+    <div class="quiz-opts">
+      <button type="button" class="quiz-opt" data-correct="false">Run VACUUM FULL immediately</button>
+      <button type="button" class="quiz-opt" data-correct="true">Look for a long-running transaction pinning <code>backend_xmin</code> in <code>pg_stat_activity</code> — VACUUM can't remove versions an open snapshot may still see</button>
+      <button type="button" class="quiz-opt" data-correct="false">Raise <code>shared_buffers</code></button>
+    </div>
+    <p class="quiz-feedback" data-explain="Cleanup is bounded by the oldest open snapshot. Fix the blocker first; only then do thresholds/fillfactor tuning — and VACUUM FULL under traffic locks the table, so it's the last resort, not the first."></p>
+  </div>
+
+  <div class="complete-box">
+    <div><strong>Finished this lesson?</strong><br><span class="muted">Progress is saved on this device only.</span></div>
+    <button type="button" class="btn btn-primary" data-complete-btn="internals" aria-pressed="false">Mark lesson as complete</button>
+  </div>
+</article>
+
+<nav class="page-nav" aria-label="Lesson navigation">
+  <a href="06-backend-playbook.html"><small>Previous</small>← The backend playbook</a>
+  <a class="next" href="08-planner-statistics-indexes.html"><small>Next lesson</small>Planner, statistics &amp; advanced indexes →</a>
+</nav>
+</main>
+
+<footer>Lesson 7 · Internals: MVCC, VACUUM &amp; bloat · PostgreSQL for Backend Engineers</footer>
+<nav class="bottom-nav" aria-label="Mobile">
+  <a href="../index.html"><span class="bn-icon" aria-hidden="true">⌂</span>Home</a>
+  <a href="08-planner-statistics-indexes.html"><span class="bn-icon" aria-hidden="true">▶</span>Next</a>
+  <a href="06-backend-playbook.html"><span class="bn-icon" aria-hidden="true">←</span>Prev</a>
+  <a href="../index.html#lessons"><span class="bn-icon" aria-hidden="true">▦</span>Lessons</a>
+</nav>
+<script src="../assets/js/main.js" defer></script>
+</body>
+</html>
